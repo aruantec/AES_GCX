@@ -1,0 +1,17 @@
+**/target/
+/AGENTS.md
+*.zip
+*.7z
+*.rom
+*.bin
+*.state
+*.pcm
+*.iso
+*.chd
+*.nv
+*.log
+*.gcm
+*.raw
+*.sav
+*.dmp
+*.pdb

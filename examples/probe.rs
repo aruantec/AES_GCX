@@ -1,0 +1,314 @@
+use aruangcx::GameCube;
+fn main() -> Result<(), String> {
+    let mut args = std::env::args_os().skip(1);
+    let mut m = GameCube::load(args.next().ok_or("probe <file> [fields]")?)?;
+    let n = args
+        .next()
+        .map(|s| s.to_string_lossy().parse::<usize>())
+        .transpose()
+        .map_err(|e| e.to_string())?
+        .unwrap_or(1);
+    if std::env::var_os("GCX_INTERPRETER").is_some() {
+        m.set_dynarec(false);
+    }
+    if let Some(path) = std::env::var_os("GCX_STATE") {
+        m.load_state(&std::fs::read(path).map_err(|e| e.to_string())?)?
+    }
+    if let Some(path) = std::env::var_os("GCX_CARD_IN") {
+        m.mount_card(&std::fs::read(path).map_err(|e| e.to_string())?)?;
+    } else if std::env::var_os("GCX_BLANK_CARD").is_some() {
+        m.mount_card(&vec![0xff; 512 * 1024])?;
+    }
+    m.profile_fallbacks(std::env::var_os("GCX_FALLBACKS").is_some());
+    if let Ok(scale) = std::env::var("GCX_SCALE") {
+        m.set_scale(
+            scale
+                .parse::<u32>()
+                .ok()
+                .filter(|s| (1..=4).contains(s))
+                .ok_or("GCX_SCALE must be 1 through 4")?,
+        );
+    }
+    if let Ok(spec) = std::env::var("GCX_FILTERS") {
+        use aruangcx::Deinterlace;
+        let mut opts = m.present_opts();
+        for token in spec.split(',').map(str::trim) {
+            match token {
+                "nearest" => opts.smooth = false,
+                "smooth" => opts.smooth = true,
+                "aa" => opts.anti_alias = true,
+                "sharpen" => opts.sharpness = 2,
+                "deblur" => opts.remove_field_blur = true,
+                "bob" => opts.deinterlace = Deinterlace::Bob,
+                "blend" => opts.deinterlace = Deinterlace::Blend,
+                "weave" => opts.deinterlace = Deinterlace::Weave,
+                "adaptive" => opts.deinterlace = Deinterlace::Adaptive,
+                _ => return Err(format!("Unknown GCX_FILTERS option {token}")),
+            }
+        }
+        m.set_present_opts(opts)
+    }
+    if std::env::var_os("GCX_GPU").is_some() {
+        #[cfg(feature = "host-gpu")]
+        if std::env::var_os("GCX_DIRECT").is_some() {
+            let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+            if std::env::var_os("GCX_DX12").is_some() {
+                desc.backends = wgpu::Backends::DX12;
+            }
+            let instance = wgpu::Instance::new(desc);
+            let adapter =
+                pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                    power_preference: wgpu::PowerPreference::HighPerformance,
+                    ..Default::default()
+                }))
+                .map_err(|e| e.to_string())?;
+            let (device, queue) =
+                pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+                    .map_err(|e| e.to_string())?;
+            m.set_gpu_device(&device, &queue);
+        } else {
+            m.set_renderer_gpu(true);
+        }
+        #[cfg(not(feature = "host-gpu"))]
+        m.set_renderer_gpu(true);
+        let begin = std::time::Instant::now();
+        while !m.raster_ready() && m.gpu_active() && begin.elapsed().as_secs() < 15 {
+            m.poll_picture();
+            std::thread::sleep(std::time::Duration::from_millis(2))
+        }
+    }
+    let start = std::env::var("GCX_PRESS_START")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok());
+    let press = std::env::var("GCX_PRESS_A")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok());
+    let mut commands = Vec::new();
+    if let Ok(spec) = std::env::var("GCX_INPUT") {
+        for event in spec.split(',') {
+            let (at, bits) = event.split_once('=').ok_or("expected field=hexmask")?;
+            commands.push((
+                at.parse::<usize>().map_err(|e| e.to_string())?,
+                u16::from_str_radix(bits, 16).map_err(|e| e.to_string())?,
+            ));
+        }
+    }
+    let warmup = std::env::var("GCX_WARMUP")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or_default();
+    let mut before = (0, 0);
+    let mut elapsed = 0;
+    // Optional interleaved stereo PCM, 48 kHz signed 16-bit little endian.
+    let mut pcm = std::env::var_os("GCX_PCM")
+        .map(|path| std::fs::File::create_new(path).map(std::io::BufWriter::new))
+        .transpose()
+        .map_err(|e| e.to_string())?;
+    let mut audio_peak = 0u16;
+    let mut nonzero = 0u64;
+    let mut full_scale = 0u64;
+    let mut period = std::time::Instant::now();
+    let mut windows = Vec::new();
+    let mut timing = Vec::new();
+    let mut started = period;
+    let interval = std::env::var("GCX_WINDOW")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or_default();
+    let quiet = std::env::var_os("GCX_QUIET").is_some();
+    // Same run-length stick tape as the AES worker replay. This keeps
+    // both renderers on the same road, including analog turns.
+    let mut tape = Vec::new();
+    if let Some(path) = std::env::var_os("GCX_PAD") {
+        for line in std::fs::read_to_string(path)
+            .map_err(|e| e.to_string())?
+            .lines()
+        {
+            let words: Vec<_> = line.split_whitespace().collect();
+            let [count, bits, x, y] = words[..] else {
+                return Err("expected fields hexmask x y".into());
+            };
+            let count = count.parse::<usize>().map_err(|e| e.to_string())?;
+            if count > 100_000 - tape.len() {
+                return Err("pad tape too long".into());
+            }
+            tape.extend(std::iter::repeat_n(
+                aruangcx::Pad {
+                    buttons: u16::from_str_radix(bits, 16).map_err(|e| e.to_string())?,
+                    stick: [
+                        x.parse().map_err(|_| "invalid X")?,
+                        y.parse().map_err(|_| "invalid Y")?,
+                    ],
+                    ..Default::default()
+                },
+                count,
+            ));
+        }
+        if tape.len() < n {
+            return Err("pad tape ends before last field".into());
+        }
+    }
+    for i in 0..n {
+        if i == warmup {
+            m.take_profile();
+            before = m.raster_stats();
+            elapsed = m.raster_ns();
+            nonzero = 0;
+            audio_peak = 0;
+            full_scale = 0;
+            period = std::time::Instant::now();
+            started = period;
+        }
+        if let Some(pad) = tape.get(i) {
+            m.set_pad(0, Some(*pad))
+        } else if !commands.is_empty() {
+            let bits = commands
+                .iter()
+                .filter(|(at, _)| i >= *at && i - *at < 8)
+                .fold(0u16, |mask, (_, b)| mask | b);
+            m.set_pad(
+                0,
+                Some(aruangcx::Pad {
+                    buttons: if bits & 0x8000 != 0 {
+                        bits & 0x1ff0
+                    } else {
+                        bits
+                    },
+                    stick: [
+                        if bits & 1 != 0 {
+                            0
+                        } else if bits & 2 != 0 {
+                            255
+                        } else {
+                            128
+                        },
+                        if bits & 4 != 0 {
+                            0
+                        } else if bits & 8 != 0 {
+                            255
+                        } else {
+                            128
+                        },
+                    ],
+                    ..Default::default()
+                }),
+            )
+        } else if start.is_some() || press.is_some() {
+            m.set_pad(
+                0,
+                Some(aruangcx::Pad {
+                    buttons: if start.is_some_and(|at| i >= at && i - at < 6) {
+                        aruangcx::buttons::START
+                    } else if press.is_some_and(|at| i >= at && i - at < 6) {
+                        aruangcx::buttons::A
+                    } else {
+                        0
+                    },
+                    ..Default::default()
+                }),
+            );
+        }
+        let result = m.run_frame();
+        for s in m.take_audio() {
+            if let Some(file) = &mut pcm {
+                std::io::Write::write_all(file, &s.to_le_bytes()).map_err(|e| e.to_string())?;
+            }
+            audio_peak = audio_peak.max(s.unsigned_abs());
+            nonzero += u64::from(s != 0);
+            full_scale += u64::from(matches!(s, i16::MIN | i16::MAX));
+        }
+        if !quiet || i + 1 == n || result.is_err() {
+            println!("{}", m.debug_report());
+        }
+        if interval > 0 && i >= warmup {
+            let now = std::time::Instant::now();
+            timing.push(now - started);
+            if timing.len().is_multiple_of(interval) {
+                windows.push(interval as f64 / (now - period).as_secs_f64());
+                period = now;
+            }
+        }
+        if let Err(e) = result {
+            if let Some(dir) = std::env::var_os("GCX_DUMP") {
+                m.write_dump(dir)?
+            }
+            return Err(e);
+        }
+    }
+    if let Some(dir) = std::env::var_os("GCX_DUMP") {
+        m.write_dump(dir)?
+    }
+    if let Some(file) = &mut pcm {
+        std::io::Write::flush(file).map_err(|e| e.to_string())?;
+    }
+    if let Some(path) = std::env::var_os("GCX_CARD_OUT") {
+        use std::io::Write;
+        let image = m.memory_card().ok_or("Slot A is empty")?;
+        std::fs::File::create_new(path)
+            .and_then(|mut f| f.write_all(image))
+            .map_err(|e| e.to_string())?;
+    }
+    if let Some(bins) = m.fallback_counts() {
+        let mut counts: Vec<_> = bins
+            .iter()
+            .copied()
+            .enumerate()
+            .filter(|&(_, n)| n != 0)
+            .collect();
+        counts.sort_unstable_by_key(|&(_, n)| std::cmp::Reverse(n));
+        println!("Interpreter bins: {:?}", &counts[..counts.len().min(20)]);
+    }
+    if !windows.is_empty() {
+        println!("Wall fields/s per {interval} fields {windows:.2?}");
+        // Include windows straddling a reporting boundary, especially when
+        // a scene transition occupies the end of one and start of the next.
+        let mut worst = (0, std::time::Duration::ZERO);
+        for i in 0..=timing.len() - interval {
+            let before = if i == 0 {
+                std::time::Duration::ZERO
+            } else {
+                timing[i - 1]
+            };
+            let dt = timing[i + interval - 1] - before;
+            if dt > worst.1 {
+                worst = (i, dt);
+            }
+        }
+        let mean = timing.len() as f64 / timing.last().unwrap().as_secs_f64();
+        for i in (1..timing.len()).rev() {
+            timing[i] = timing[i] - timing[i - 1];
+        }
+        timing.sort_unstable();
+        let ms = |p: usize| timing[(timing.len() * p).div_ceil(100) - 1].as_secs_f64() * 1000.;
+        println!(
+            "Wall mean {mean:.2} fields/s, minimum rolling {interval} {:.2} at offset {}, field ms p50 {:.2} p95 {:.2} p99 {:.2} max {:.2}",
+            interval as f64 / worst.1.as_secs_f64(),
+            warmup + worst.0,
+            ms(50),
+            ms(95),
+            ms(99),
+            ms(100)
+        );
+    }
+    if std::env::var_os("GCX_GPU").is_some() {
+        m.poll_picture();
+        let (batches, tris) = m.raster_stats();
+        println!(
+            "Display {} raster ready={} batches={} triangles={} dispatch_ms={:.2}",
+            m.gpu_note(),
+            m.raster_ready(),
+            batches - before.0,
+            tris - before.1,
+            (m.raster_ns() - elapsed) as f64 * 1e-6
+        );
+    }
+
+    if let Some(path) = std::env::var_os("GCX_PREVIEW") {
+        m.write_preview(path)?
+    }
+    println!(
+        "PCM peak={audio_peak} nonzero={nonzero} full_scale={full_scale} {:?}",
+        m.take_profile()
+    );
+    Ok(())
+}
