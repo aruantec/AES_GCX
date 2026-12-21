@@ -30,10 +30,16 @@ fn firmware_video_and_disc_handoff() {
         if let Err(fault) = boot.run_frame() {
             let stats = boot.take_profile();
             eprintln!(
-                "Firmware runtime: {} interpreted, {} native, {} memory fault",
+                "Firmware runtime: {} interpreted, {} native, {} at PC {:08x}, MSR {:08x}",
                 stats.interpreted,
                 stats.native_instructions,
-                fault.contains("address")
+                if fault.starts_with("Invalid instruction address") {
+                    "unmapped instruction fetch"
+                } else {
+                    "execution stopped"
+                },
+                boot.cpu().pc,
+                boot.cpu().msr
             );
             panic!(
                 "Firmware stopped after {} fields ({visible} visible)",
@@ -109,6 +115,37 @@ fn synthetic_media_and_dump() {
     assert_eq!(pal.refresh_rate(), 50.0);
     assert!(pal.ipl_startup(vec![0; 32]).is_err());
     let mut rom = vec![0; 2 << 20];
+    // Hard reset must discard the direct-loader HID2 settings. A disabled
+    // paired operation traps as illegal even with floating point unavailable.
+    put(&mut rom, 0x100, 0x1020_002a); // ps_add
+    put(&mut rom, 0x700, 0x4800_0000);
+    let mut cold = pal.ipl_startup(rom.clone()).unwrap();
+    assert_eq!((cold.cpu().pc, cold.cpu().msr), (0xfff0_0100, 0x40));
+    cold.run_cycles(1).unwrap();
+    assert_eq!(cold.cpu().pc, 0xfff0_0700);
+    drop(cold);
+    put(&mut rom, 0x100, 0xc020_1200); // lfs
+    let mut cold = pal.ipl_startup(rom.clone()).unwrap();
+    cold.run_cycles(1).unwrap();
+    assert_eq!(cold.cpu().pc, 0xfff0_0800);
+    drop(cold);
+
+    // A relative branch can wrap from the high ROM window into real RAM.
+    // The address immediately above MEM1 must never alias the start of RAM.
+    for (disp, target, mapped) in [(0x10_0700, 0x800, true), (0x18f_ff00, 0x180_0000, false)] {
+        put(&mut rom, 0x100, 0x4800_0000 | disp);
+        let mut cold = pal.ipl_startup(rom.clone()).unwrap();
+        cold.run_cycles(1).unwrap();
+        assert_eq!(cold.cpu().pc, target);
+        if !mapped {
+            assert!(
+                cold.run_cycles(1)
+                    .unwrap_err()
+                    .starts_with("Invalid instruction address")
+            );
+        }
+    }
+
     // Synthetic reset program: display a pair of white pixels, then idle.
     for (i, w) in [
         0x3c60cc00, 0x38800001, 0xb0832002, 0x38802000, 0x9083201c, 0x3ca0fff0, 0x80a50200,

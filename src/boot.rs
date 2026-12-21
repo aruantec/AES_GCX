@@ -94,6 +94,8 @@ impl GameCube {
         boot.state.bus.ipl = Some(image.into_boxed_slice());
         boot.state.cpu.pc = 0xfff0_0100;
         boot.state.cpu.msr = 0x40;
+        // Gekko hard reset (table 4-8), before the loader enables paired singles.
+        boot.state.cpu.spr[920] = 0;
         Ok(boot)
     }
     pub fn ipl_handoff(&self) -> bool {

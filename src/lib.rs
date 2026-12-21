@@ -333,6 +333,7 @@ impl GameCube {
                                         let next = store >> 26;
                                         if !matches!(next, 36 | 38 | 44 | 52 | 60)
                                             || next >= 52 && cpu.msr & 0x2000 == 0
+                                            || next == 60 && !cpu.facilities_enabled(store)
                                         {
                                             break;
                                         }

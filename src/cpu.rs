@@ -1,6 +1,11 @@
 use crate::bus::Bus;
 use serde::{Deserialize, Serialize};
 const CA: u32 = 1 << 29;
+const LSQE: u32 = 1 << 31;
+const PSE: u32 = 1 << 29;
+const LCE: u32 = 1 << 28;
+const SRR1_MSR: u32 = 0x87c0_ffff;
+const ILLEGAL: u32 = 0x0008_0000;
 #[repr(C)]
 #[derive(Serialize, Deserialize)]
 pub struct Cpu {
@@ -30,7 +35,7 @@ impl Cpu {
     pub(crate) fn new() -> Self {
         let mut spr = vec![0; 1024];
         spr[287] = 0x00083214;
-        spr[920] = 0xa0000000;
+        spr[920] = LSQE | PSE;
         Self {
             gpr: [0; 32],
             pc: 0,
@@ -82,7 +87,7 @@ impl Cpu {
     }
     pub(crate) fn exception(&mut self, vector: u32) {
         self.spr[26] = self.pc;
-        self.spr[27] = self.msr;
+        self.spr[27] = self.msr & SRR1_MSR;
         self.msr &= !0xef36;
         self.pc = if self.msr & 0x40 != 0 { 0xfff0_0000 } else { 0 } | vector;
     }
@@ -131,8 +136,62 @@ impl Cpu {
             _ => false,
         }
     }
+    // Gekko HID2 (table 2-6). Indexed quantized transfers only require PSE.
+    #[inline]
+    pub(crate) fn required_hid2(w: u32) -> u32 {
+        match w >> 26 {
+            4 if w >> 1 & 1023 == 1014 => LCE,
+            4 => PSE,
+            56 | 57 | 60 | 61 => PSE | LSQE,
+            _ => 0,
+        }
+    }
+    #[inline]
+    pub(crate) fn facilities_enabled(&self, w: u32) -> bool {
+        let required = Self::required_hid2(w);
+        required == 0 || self.spr[920] & required == required
+    }
+
+    // Separate illegal Gekko encodings from valid operations that the
+    // interpreter may not implement. A-form instructions have a 5-bit XO.
+    #[inline]
+    pub(crate) fn illegal_fp(w: u32) -> bool {
+        let x = w >> 1 & 1023;
+        match w >> 26 {
+            59 => !matches!(x & 31, 18 | 20 | 21 | 24 | 25 | 28..=31),
+            63 => {
+                !matches!(x & 31, 18 | 20 | 21 | 23 | 25 | 26 | 28..=31)
+                    && !matches!(
+                        x,
+                        0 | 12
+                            | 14
+                            | 15
+                            | 32
+                            | 38
+                            | 40
+                            | 64
+                            | 70
+                            | 72
+                            | 134
+                            | 136
+                            | 264
+                            | 583
+                            | 711
+                    )
+            }
+            _ => false,
+        }
+    }
+
     // Return false for unsupported instructions. The caller retains the faulting PC.
     pub(crate) fn execute(&mut self, w: u32, bus: &mut Bus) -> bool {
+        // An illegal instruction takes priority over FP unavailable, with
+        // SRR0 pointing at the rejected operation and SRR1 recording why.
+        if !self.facilities_enabled(w) || Self::illegal_fp(w) {
+            self.exception(0x700);
+            self.spr[27] |= ILLEGAL;
+            return true;
+        }
         if self.msr & 0x2000 == 0 && Self::uses_fpu(w) {
             self.exception(0x800);
             return true;
@@ -195,7 +254,7 @@ impl Cpu {
                 }
                 50 => {
                     self.pc = self.spr[26] & !3;
-                    self.msr = self.spr[27]
+                    self.msr = self.spr[27] & SRR1_MSR
                 }
                 150 => {}
                 _ => {
@@ -501,7 +560,7 @@ impl Cpu {
         let c = self.fpr[(w >> 6 & 31) as usize].map(f64::from_bits);
         let f = w >> 23 & 7;
         match x {
-            0 | 32 | 64 | 96 => {
+            0 | 32 | 64 | 96 if paired || x < 64 => {
                 let i = (x >> 6) as usize;
                 let v = if a[i] < b[i] {
                     8
@@ -515,6 +574,17 @@ impl Cpu {
                 self.field(f, v);
                 self.fpscr = (self.fpscr & !0xf000) | (v << 12);
                 return true;
+            }
+            64 if !paired => {
+                // mcrfs copies the field before clearing its exception bits.
+                let shift = 28 - (w >> 18 & 7) * 4;
+                self.field(f, self.fpscr >> shift & 15);
+                self.fpscr &= !(0x9ff8_0700 & (15 << shift));
+                let invalid = self.fpscr & 0x01f8_0700 != 0;
+                self.fpscr = (self.fpscr & !0x6000_0000) | (invalid as u32) << 29;
+                if self.fpscr >> 22 & self.fpscr & 0xf8 != 0 {
+                    self.fpscr |= 0x4000_0000;
+                }
             }
             583 if !paired => self.fpr[d][0] = 0xfff8000000000000 | self.fpscr as u64,
             711 if !paired => {

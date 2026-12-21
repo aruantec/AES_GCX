@@ -1,5 +1,60 @@
 use super::*;
 #[test]
+fn scalar_status_transfer_is_not_a_paired_compare() {
+    let mut bus = Bus::new();
+    let mut c = Cpu::new();
+    c.fpscr = 0x1000_2000;
+    c.cr = 0x4321_0000;
+    // mcrfs cr5, cr0
+    assert!(c.execute(63 << 26 | 5 << 23 | 64 << 1, &mut bus));
+    assert_eq!(c.cr, 0x4321_0100);
+    assert_eq!(c.fpscr, 0x2000);
+}
+
+#[test]
+fn disabled_gekko_facilities_take_program_exception_before_fpu() {
+    let mut bus = Bus::new();
+    let mut c = Cpu::new();
+    for (word, hid2) in [
+        (59 << 26 | 22 << 1, 0),  // fsqrts is not implemented by Gekko
+        (63 << 26 | 22 << 1, 0),  // fsqrt
+        (59 << 26, 0),            // no comparison under opcode 59
+        (0x1020_002a, 0),         // ps_add without PSE
+        (56 << 26, 0x2000_0000),  // psq_l without LSQE
+        (60 << 26, 0x8000_0000),  // psq_st without PSE
+        (4 << 26 | 1014 << 1, 0), // dcbz_l without LCE
+    ] {
+        for msr in [0x40, 0x2040] {
+            c.msr = msr;
+            c.pc = 0xfff0_0100;
+            c.spr[920] = hid2;
+            bus.put(0, 123);
+            assert!(c.execute(word, &mut bus));
+            assert_eq!(c.pc, 0xfff0_0700);
+            assert_eq!(c.spr[26], 0xfff0_0100);
+            assert_eq!(c.spr[27], msr | 0x80000);
+            assert_eq!(bus.read(0, 4), 123);
+            assert!(c.execute(0x4c00_0064, &mut bus));
+            assert_eq!((c.pc, c.msr), (0xfff0_0100, msr));
+        }
+    }
+}
+
+#[cfg(all(feature = "dynarec", target_arch = "x86_64"))]
+#[test]
+fn hot_block_rechecks_paired_enable() {
+    let mut m = machine(&[0x38a50001, 0x1020002a, 0x4bfffff8]);
+    m.run_cycles(30000).unwrap();
+    assert!(m.take_profile().native_instructions > 25000);
+    m.state.cpu.spr[920] = 0;
+    m.state.bus.put(0x700, 0x48000000);
+    m.run_cycles(9).unwrap();
+    assert_eq!(m.cpu().gpr[5], 10001);
+    assert_eq!(m.cpu().pc, 0x700);
+    assert_eq!(m.cpu().spr[26], 0x80003104);
+}
+
+#[test]
 fn sram_returns_valid_stereo_settings_without_a_card() {
     let mut b = Bus::new();
     for (offset, value) in [

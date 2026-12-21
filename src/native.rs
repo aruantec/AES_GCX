@@ -155,7 +155,7 @@ impl Cache {
                 budget,
                 0,
                 self.slots.as_ptr(),
-                cpu.spr[912..920].as_ptr(),
+                cpu.spr[912..=920].as_ptr(),
             )
         };
         if retired == u32::MAX {
@@ -232,6 +232,9 @@ fn compile(start: u32, source: &[u8], gqr: &[u32]) -> Option<(u8, Vec<u8>)> {
     let fma = std::is_x86_feature_detected!("fma");
     for bytes in source.as_chunks::<4>().0.iter().take(32) {
         let w = u32::from_be_bytes(*bytes);
+        if Cpu::illegal_fp(w) {
+            break;
+        }
         let op = w >> 26;
         let x = w >> 1 & 1023;
         let d = (w >> 21 & 31) as i32 * 4;
@@ -558,7 +561,7 @@ fn compile(start: u32, source: &[u8], gqr: &[u32]) -> Option<(u8, Vec<u8>)> {
                 let (src, dst) = if x == 339 { (spr, d) } else { (d, spr) };
                 dynasm!(a;mov eax,[rcx+src];mov [rcx+dst],eax)
             }
-            4 | 59 | 63 if matches!(x, 0 | 32 | 64 | 96) => {
+            4 | 63 if matches!(x, 0 | 32) || op == 4 && matches!(x, 64 | 96) => {
                 let lane = (x >> 6) as i32 * 8;
                 let shift = 28 - (w >> 23 & 7) * 4;
                 let fpscr = offset_of!(Cpu, fpscr) as i32;
@@ -1072,12 +1075,18 @@ fn compile(start: u32, source: &[u8], gqr: &[u32]) -> Option<(u8, Vec<u8>)> {
     let n = len as usize * 4;
     // A chain can reach this block after a context switch with MSR[FP]
     // clear. Leave the block cached and let the interpreter fault precisely.
-    if source[..n]
+    let words = source[..n]
         .as_chunks::<4>()
         .0
         .iter()
-        .any(|b| Cpu::uses_fpu(u32::from_be_bytes(*b)))
-    {
+        .map(|b| u32::from_be_bytes(*b));
+    let required = words.clone().map(Cpu::required_hid2).fold(0, |a, b| a | b) as i32;
+    if required != 0 {
+        // HID2 follows the eight GQRs in the sixth argument. A guest mtspr
+        // terminates its block, so one check covers the entire block.
+        dynasm!(guard;mov r10,[rsp+48];mov eax,DWORD [r10+32];and eax,required;cmp eax,required;je BYTE >enabled;mov DWORD [rcx+PC],start as i32;mov eax,r9d;ret;enabled:);
+    }
+    if words.clone().any(Cpu::uses_fpu) {
         let msr = offset_of!(Cpu, msr) as i32;
         dynasm!(guard;test DWORD [rcx+msr],0x2000;jnz BYTE >ready;mov DWORD [rcx+PC],start as i32;mov eax,r9d;ret;ready:);
     }
