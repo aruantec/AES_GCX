@@ -126,7 +126,11 @@ fn texgen(s:u32,v:u32,k:u32,idx:u32,p:vec3f,n:vec3f)->vec2f {
     let i=v+9+2*select(k,source-5,tex);
     let uv=vec2f(f(i),f(i+1));
     if (config&112)!=0 || (!tex && source>1) {return uv;}
-    var a=select(select(p,n,source==1),vec3f(uv,1.0),tex);
+    var a=select(p,vec3f(uv,1.0),tex);
+    if source==1 {
+        let nm=s+264+3*(data[v+17]&31);
+        a=vec3f(dot3(xyz(nm),n),dot3(xyz(nm+3),n),dot3(xyz(nm+6),n));
+    }
     if (config&4)==0 {a.z=1.0;}
     var stq=rows(s+4*idx,a);
     if (config&2)==0 {stq.z=1.0;}
@@ -168,9 +172,7 @@ fn main(@builtin(global_invocation_id) tid:vec3u) {
         // The host bins on an exact 1/16-pixel grid. Retain the host
         // endpoint at a rounding boundary if the adapter contracts a MAD.
         let xy=vec2u(clamp(floor(win.xy*iw*16.0+vec2f(0.5)),vec2f(0),vec2f(10240,8448)));
-        if xy.x==scene[dst] && xy.y==scene[dst+1] {
-            scene[dst]=xy.x;
-            scene[dst+1]=xy.y;
+        if xy.x==(scene[dst]&65535) && xy.y==(scene[dst+1]&65535) {
             scene[dst+2]=bitcast<u32>(clamp(win.z*iw,0.0,16777215.0));
             scene[dst+3]=bitcast<u32>(iw);
         }

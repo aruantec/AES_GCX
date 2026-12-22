@@ -1,8 +1,29 @@
 //! Standalone GameCube emulation for AES.
 mod ax;
+mod blank_card;
+pub use blank_card::formatted_card;
 mod boot;
 mod bus;
 mod card;
+pub use card::Slot;
+mod bluetooth;
+mod dsp_lle;
+mod mem;
+mod storage;
+mod wii;
+mod wii_disc;
+pub use wii_disc::{Container as WiiContainer, WiiDisc};
+/// Number of Wii common key candidates in `source`: 16 raw bytes, or text
+/// where every standalone 32-hex-digit token outside '#' comments counts.
+/// Lets a host validate a typed key or key file before loading.
+/// GCX_NATIVE_MEM1_ONLY: keep native transfers to MEM1 (A/B diagnostics).
+fn native_mem1_only() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("GCX_NATIVE_MEM1_ONLY").is_some())
+}
+pub fn wii_key_candidates(source: &[u8]) -> usize {
+    wii::key_candidates(source).len()
+}
 mod cpu;
 mod font;
 #[cfg(feature = "host-gpu")]
@@ -43,6 +64,14 @@ pub mod buttons {
     pub const X: u16 = 1024;
     pub const Y: u16 = 2048;
     pub const START: u16 = 4096;
+    // Only the Wii Remote sees these. GameCube controller reports have no
+    // room for them.
+    pub const MINUS: u16 = 0x2000;
+    pub const HOME: u16 = 0x4000;
+    /// While held, the C stick tilts the remote instead of pointing with it.
+    pub const TILT: u16 = 0x8000;
+    /// C button of the Nunchuk.
+    pub const C: u16 = 128;
 }
 /// Sticks are centered at 128. Triggers range from 0 to 255.
 #[derive(Clone, Copy, Serialize, Deserialize, Debug)]
@@ -157,7 +186,7 @@ impl GameCube {
         &self.title
     }
     pub fn refresh_rate(&self) -> f64 {
-        486000000.0 / self.state.bus.field_cycles() as f64
+        self.state.bus.clock() as f64 / self.state.bus.field_cycles() as f64
     }
     pub fn frame_count(&self) -> u64 {
         self.state.frames
@@ -194,7 +223,9 @@ impl GameCube {
             self.profile.gpu_wait_ns = std::mem::take(&mut engine.wait_ns);
             self.profile.readback_bytes = std::mem::take(&mut engine.readback_bytes);
             self.profile.hardware_triangles = std::mem::take(&mut engine.hardware_triangles);
-            self.profile.upload_bytes = std::mem::take(&mut engine.upload_bytes);
+            self.profile.upload_bytes = engine
+                .upload_bytes
+                .swap(0, std::sync::atomic::Ordering::Relaxed);
             if let Some(xf) = &mut engine.xf {
                 self.profile.xf_triangles = std::mem::take(&mut xf.total);
             }
@@ -207,6 +238,12 @@ impl GameCube {
         self.run_cycles(n - self.state.bus.cycles % n)
     }
     pub fn run_cycles(&mut self, n: u64) -> Result<(), String> {
+        let result = self.advance(n);
+        // Nothing outside observes RAM with queued EFB copies.
+        self.state.bus.settle(true);
+        result
+    }
+    fn advance(&mut self, n: u64) -> Result<(), String> {
         let mark = Instant::now();
         #[cfg(all(windows, target_arch = "x86_64"))]
         let _placement = if n >= 1_000_000 {
@@ -224,7 +261,7 @@ impl GameCube {
         let end = bus
             .cycles
             .checked_add(n)
-            .filter(|&t| t < u64::MAX - 10_000_000)
+            .filter(|&t| t < u64::MAX - 15_000_000)
             .ok_or("Cycle counter overflow")?;
         let field = bus.field_cycles();
         let step = field / bus.lines();
@@ -262,9 +299,27 @@ impl GameCube {
                 #[allow(clippy::never_loop)]
                 let (pc, w) = loop {
                     let pc = cpu.pc;
+                    // A boot ROM machine stops when it calls the apploader's
+                    // close function or jumps to the game.
+                    if bus.apploader_entry == Some(pc) {
+                        bus.apploader_close = Some(cpu.gpr[5]);
+                    }
+                    let close = bus.apploader_close.and_then(|p| {
+                        let at = (p & 0x01ff_ffff) as usize;
+                        let b = bus.ram.get(at..at + 4)?;
+                        Some(u32::from_be_bytes(b.try_into().unwrap()))
+                    });
+                    if bus.handoff_pc == Some(pc) || close.is_some_and(|c| c != 0 && c == pc) {
+                        bus.apploader_requested = true;
+                        bus.catch_up();
+                        return Ok(());
+                    }
                     let p = (pc & 0x3fffffff) as usize;
                     if p + 4 > RAM || pc >> 30 == 1 || pc & 3 != 0 {
-                        if pc >= 0xfff0_0000 && pc & 3 == 0 && bus.ipl.is_some() {
+                        if pc & 3 == 0
+                            && ((pc >= 0xfff0_0000 && bus.ipl.is_some())
+                                || bus.mem2_offset(pc, 4).is_some())
+                        {
                             break (pc, bus.read(pc, 4));
                         }
                         bus.catch_up();
@@ -272,9 +327,17 @@ impl GameCube {
                     }
                     #[cfg(all(feature = "dynarec", target_arch = "x86_64"))]
                     {
-                        let exit =
-                            self.cache
-                                .run(cpu, &mut bus.ram, p, (until - bus.cycles) as u32);
+                        cpu.native_entry = bus.cycles;
+                        cpu.native_until = until;
+                        let ram = bus.ram.as_mut_ptr() as i64;
+                        cpu.locked_delta = bus.locked.as_mut_ptr() as i64 - ram;
+                        (cpu.mem2_delta, cpu.mem2_size) = match bus.wii.as_deref_mut() {
+                            Some(w) if !native_mem1_only() => {
+                                (w.mem2.as_mut_ptr() as i64 - ram, w.mem2.len() as u32)
+                            }
+                            _ => (0, 0),
+                        };
+                        let exit = self.cache.run(cpu, bus, p, (until - bus.cycles) as u32);
                         if exit != 0 {
                             let n = (exit & !native::BUS_EXIT) as u64;
                             self.profile.dispatches += 1;
@@ -282,6 +345,7 @@ impl GameCube {
                             let skipped = std::mem::take(&mut self.cache.skipped);
                             self.profile.idle_cycles += skipped;
                             self.profile.native_instructions += n - skipped;
+                            self.profile.bus_stores += std::mem::take(&mut cpu.gather_stores);
                             if exit & native::BUS_EXIT != 0 {
                                 let at = (cpu.pc & 0x3fffffff) as usize;
                                 let word =
@@ -387,6 +451,7 @@ impl GameCube {
             if bus.cycles % field == 0 {
                 #[cfg(all(feature = "dynarec", target_arch = "x86_64"))]
                 self.cache.pack();
+                bus.settle(true);
                 self.display.prepare(video);
                 video.capture(bus);
                 *frames += 1;
@@ -406,6 +471,21 @@ impl GameCube {
         self.profile.total_ns += mark.elapsed().as_nanos() as u64;
         Ok(())
     }
+    pub fn scale_shaders_ready(&self) -> bool {
+        #[cfg(feature = "host-gpu")]
+        {
+            self.state
+                .bus
+                .gx
+                .engine
+                .as_ref()
+                .is_some_and(|e| e.shaders_ready())
+        }
+        #[cfg(not(feature = "host-gpu"))]
+        {
+            false
+        }
+    }
     pub fn raster_ready(&self) -> bool {
         #[cfg(feature = "host-gpu")]
         {
@@ -421,6 +501,15 @@ impl GameCube {
         #[cfg(feature = "host-gpu")]
         if let Some(renderer) = &self.state.bus.gx.engine {
             return renderer.elapsed_ns;
+        }
+        0
+    }
+    /// Host time spent waiting for the GPU since the last `take_profile`. A
+    /// host can tell from it whether a lower scale would save any time.
+    pub fn gpu_wait_ns(&self) -> u64 {
+        #[cfg(feature = "host-gpu")]
+        if let Some(renderer) = &self.state.bus.gx.engine {
+            return renderer.wait_ns;
         }
         0
     }

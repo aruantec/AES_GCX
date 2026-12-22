@@ -1,6 +1,7 @@
 //! Mailbox-level stereo mix for the observed BABE descriptor family.
 //! Offsets are 16-bit words. Cursors and histories live in the guest
 //! parameter blocks, including at the boundary between two DMA periods.
+pub(crate) mod wii;
 use crate::mixer::Mixer;
 const FRAMES: usize = 160;
 const WORDS: usize = 94;

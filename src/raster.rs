@@ -2,20 +2,63 @@
 //! owns one EFB pixel and applies every covering primitive in FIFO order.
 use crate::{
     gx::software,
-    material::{Material, Program, layout},
+    material::{self, HEADER, Material, Program, RECORD, STAGE, layout},
+    mem::{Mem, MemMut},
+    video::MAX_SCALE,
 };
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering::Relaxed},
+        mpsc::{Receiver, sync_channel},
+    },
+};
+use submit::{Pool, Submitter};
 use wgpu::*;
+#[path = "detail.rs"]
+mod detail;
+#[path = "enhanced.rs"]
+mod enhanced;
+#[path = "shape.rs"]
+mod shape;
+#[path = "submit.rs"]
+mod submit;
 #[path = "tiles.rs"]
 mod tiles;
-#[path = "visibility.rs"]
-mod visibility;
 #[path = "xf.rs"]
 mod xf;
-const PIXELS: usize = 640 * 528;
+const EFB_ROWS: usize = 528;
+const PIXELS: usize = 640 * EFB_ROWS;
 const TILES: usize = PIXELS / 64;
 const SCENE: usize = 8 * 1024 * 1024;
 const REFS: usize = 2 * 1024 * 1024;
+// Words in front of the tile lists: their offsets, the clear rectangle,
+// color and depth and the enhanced scale.
+const HEAD: usize = TILES + 1 + 4 + 1;
+
+// Bytes of the enhanced color plane at scale `k`.
+fn scaled_bytes(k: u32) -> u64 {
+    (PIXELS * 4) as u64 * u64::from(k) * u64::from(k)
+}
+
+// The enhanced target has a texture per plane, and display copies keep the
+// color plane in a storage buffer. Return the largest scale whose allocations
+// fit the device limits.
+fn supported_scale(limits: &Limits) -> u32 {
+    let dimension = limits.max_texture_dimension_2d;
+    let binding = u64::from(limits.max_storage_buffer_binding_size);
+    (2..=MAX_SCALE)
+        .rev()
+        .find(|&k| {
+            let bytes = scaled_bytes(k);
+            640 * k <= dimension
+                && 528 * k <= dimension
+                && bytes <= limits.max_buffer_size
+                && bytes <= binding
+        })
+        .unwrap_or(1)
+}
 
 struct Rows {
     lo: u32,
@@ -52,108 +95,92 @@ impl Rows {
         self.lo.max(request.start) < self.hi.min(request.end)
     }
 }
-pub struct Transfer<'a> {
+/// An EFB copy the shader can encode.
+pub struct Transfer {
     pub rect: [usize; 4],
     pub step: usize,
     pub format: u32,
     pub pixel_format: u32,
     pub stride: usize,
-    pub dst: &'a mut [u8],
+    pub dest: usize,
+    pub len: usize,
 }
-impl Transfer<'_> {
-    // Repeated visibility probes often inspect the same scanlines at
-    // different X coordinates. A short continuous depth read covers them
-    // all and requires no packing dispatch.
-    fn depth_band(&self) -> Option<std::ops::Range<usize>> {
-        let [_, y, _, h] = self.rect;
-        (self.format == 6 && self.pixel_format == 3 && self.dst.len() == 64 && h <= 8)
-            .then_some(y..y + h)
-    }
-    fn pack_depth(&mut self, depth: &[u32]) {
-        let [x, y, w, h] = self.rect;
-        for i in 0..16 {
-            let px = x + ((i % 4) * self.step).min(w - 1);
-            let py = y + ((i / 4) * self.step).min(h - 1);
-            let [_, r, g, b] = depth[py * 640 + px].to_be_bytes();
-            self.dst[i * 2..i * 2 + 2].copy_from_slice(&[255, r]);
-            self.dst[32 + i * 2..34 + i * 2].copy_from_slice(&[g, b]);
-        }
-    }
-}
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct CopyKey {
-    rect: [usize; 4],
-    step: usize,
-    format: u32,
-    pixel: u32,
-    stride: usize,
-    len: usize,
-}
-// Learn from completed native copy intervals, independent of host timing.
-// With multiple large draws ending in texture reads, submit a prefix
-// while the CPU is still building the tail of each draw. Small probes
-// already have an early fence and do not benefit from extra submissions.
-#[derive(Default)]
-struct CopyPressure {
-    prefix: usize,
-    heavy_reads: u8,
-    overlap: bool,
-}
-impl CopyPressure {
-    const EARLY: usize = 2048;
-
-    fn barrier(&mut self, tail: usize, texture_bytes: usize) {
-        if texture_bytes > 64 && self.prefix + tail >= Self::EARLY {
-            self.heavy_reads = self.heavy_reads.saturating_add(1);
-        }
-        self.prefix = 0;
-    }
-    fn scanout(&mut self) {
-        self.overlap = self.heavy_reads >= 2;
-        self.heavy_reads = 0;
-        self.prefix = 0;
-    }
+/// A copy the GPU has queued but guest RAM does not hold yet. The matching
+/// texture memory on the GPU is already current for later draws.
+struct Landing {
+    range: std::ops::Range<usize>,
+    buffer: Buffer,
+    submission: Receiver<SubmissionIndex>,
+    /// For display copies, RAM at the time of the copy.
+    before: Option<Vec<u8>>,
 }
 
-pub struct Engine {
-    pressure: CopyPressure,
-    pub(crate) xf: Option<xf::Transform>,
-    depth_band: std::ops::Range<usize>,
-    rgba_key: Option<CopyKey>,
-    rgba_bytes: Vec<u8>,
-    small_copy: Option<(CopyKey, [u8; 64])>,
-    // A matching depth request after a color read enables speculation
-    // for the next pair. Only a completed read can satisfy the CPU.
-    predict_depth: bool,
-    depth_key: Option<CopyKey>,
-    depth_bytes: Vec<u8>,
+/// What the submission thread needs to encode a batch.
+struct Gpu {
+    device: Device,
+    queue: Queue,
+    pipeline: ComputePipeline,
+    group: BindGroup,
     pack: ComputePipeline,
     pack_group: BindGroup,
     params: Buffer,
     packed: Buffer,
-    device: Device,
-    queue: Queue,
-    pipeline: ComputePipeline,
-    module: ShaderModule,
-    variants: [Option<ComputePipeline>; 3],
-    group: BindGroup,
     scene: Buffer,
     bin: Buffer,
     fb: Buffer,
     staging: Buffer,
+}
+struct Draw {
+    /// Tiles to shade.
+    groups: [u32; 2],
+    clear: Option<[u32; 4]>,
+    index: tiles::Packed,
+    /// Words from `from` on go to byte `at` of the scene buffer.
+    scene: Arc<Vec<u32>>,
+    from: usize,
+    at: u64,
+    xf: Option<xf::Batch>,
+    enhanced: Option<(
+        Arc<enhanced::Target>,
+        Arc<Mutex<enhanced::Pipelines>>,
+        enhanced::Runs,
+        Vec<u32>,
+    )>,
+}
+
+pub struct Engine {
+    // Dropped first, so that no batch outlives the engine.
+    submit: Submitter,
+    gpu: Arc<Gpu>,
+    scene_pool: Pool,
+    index_pool: Pool,
+    /// The scene of a batch whose readback is pending.
+    sent: Option<Arc<Vec<u32>>>,
+    pub(crate) xf: Option<xf::Transform>,
+    landings: Vec<Landing>,
+    idle: Vec<Buffer>,
+    /// Reused lists for `Landing::before`.
+    below: Vec<Vec<u8>>,
+    device: Device,
+    enhanced: Option<(Arc<Mutex<enhanced::Pipelines>>, enhanced::Progress)>,
+    runs: enhanced::Runs,
+    /// Structures of draw programs with a shader of their own.
+    shapes: Option<shape::Shapes>,
     scale: u32,
+    max_scale: u32,
+    denied_scale: Option<u32>,
+    scale_note: Option<String>,
     scaled: Option<Scaled>,
     resident: bool,
     clear: Option<[u32; 4]>,
     pub(crate) overwritten: [u32; 2],
     data: Vec<u32>,
     uploaded: usize,
-    index: Vec<u32>,
     tiles: tiles::Tiles,
     prims: Vec<usize>,
     refs: usize,
-    coverage: u8,
     pub hardware_triangles: u64,
+    batch_tiles: [u32; 2],
     color_rows: Rows,
     depth_rows: Rows,
     textures: HashMap<(u32, usize), u32>,
@@ -161,12 +188,11 @@ pub struct Engine {
     // The host shadow mirrors queued writes and is never guest state.
     texture_ram: Vec<u8>,
     sampled: Vec<std::ops::Range<usize>>,
-    last: Option<(Program, u32, [u64; 2])>,
-    lods: Vec<([u64; 2], u32)>,
+    last: Option<(Program, u32, enhanced::Draw)>,
     pub elapsed_ns: u64,
     pub wait_ns: u64,
     pub readback_bytes: u64,
-    pub upload_bytes: u64,
+    pub upload_bytes: Arc<AtomicU64>,
     pub batches: u64,
     pub rendered: u64,
     pub failed: bool,
@@ -180,7 +206,7 @@ fn mark_video_planes(m: &mut [u32]) {
     let mut planes = [(0usize, 0u32, 0u32); 3];
     let mut n = 0;
     for i in 0..count {
-        let j = 13 + 7 * i;
+        let j = HEADER + STAGE * i;
         if m[j + 5] == u32::MAX {
             continue;
         }
@@ -205,25 +231,56 @@ fn mark_video_planes(m: &mut [u32]) {
 
 #[test]
 fn planar_filter_requires_matched_chroma_planes() {
-    let mut m = [0; 34];
+    let mut m = [0; HEADER + 3 * STAGE];
+    let [a, b, c] = [0, 1, 2].map(|i| HEADER + i * STAGE);
     m[7] = 3;
-    m[16] = (1 << 20) | (239 << 10) | 319;
-    m[23] = (1 << 20) | (119 << 10) | 159;
-    m[30] = m[23] + 1;
+    m[a + 3] = (1 << 20) | (239 << 10) | 319;
+    m[b + 3] = (1 << 20) | (119 << 10) | 159;
+    m[c + 3] = m[b + 3] + 1;
     mark_video_planes(&mut m);
-    assert_eq!(m[13] | m[20] | m[27], 0);
-    m[30] = m[23];
+    assert_eq!(m[a] | m[b] | m[c], 0);
+    m[c + 3] = m[b + 3];
     mark_video_planes(&mut m);
-    assert_eq!(m[13] & m[20] & m[27], 1 << 25);
+    assert_eq!(m[a] & m[b] & m[c], 1 << 25);
 }
 
+fn texture_offset(addr: usize, len: usize) -> Option<usize> {
+    if addr >= crate::mem::MEM2_BASE {
+        let at = addr - crate::mem::MEM2_BASE;
+        (at.checked_add(len)? <= crate::wii::MEM2).then_some(crate::RAM + at)
+    } else {
+        (addr.checked_add(len)? <= crate::RAM).then_some(addr)
+    }
+}
+#[test]
+fn texture_cache_banks_are_disjoint() {
+    use crate::{RAM, mem::MEM2_BASE, wii::MEM2};
+    assert_eq!(texture_offset(RAM - 4, 4), Some(RAM - 4));
+    assert_eq!(texture_offset(RAM - 4, 8), None);
+    assert_eq!(texture_offset(MEM2_BASE, 4), Some(RAM));
+    assert_eq!(
+        texture_offset(MEM2_BASE + MEM2 - 4, 4),
+        Some(RAM + MEM2 - 4)
+    );
+    assert_eq!(texture_offset(MEM2_BASE + MEM2 - 4, 8), None);
+}
 impl Engine {
-    pub fn create(device: &Device, queue: &Queue) -> Self {
-        let module = device.create_shader_module(include_wgsl!("raster.wgsl"));
+    pub fn create(device: &Device, queue: &Queue, wii: bool) -> Self {
+        let module = |source: &'static str| {
+            device.create_shader_module(ShaderModuleDescriptor {
+                label: None,
+                source: ShaderSource::Wgsl(source.into()),
+            })
+        };
         let pipeline = device.create_compute_pipeline(&ComputePipelineDescriptor {
             label: Some("GX ordered tiles"),
             layout: None,
-            module: &module,
+            module: &module(concat!(
+                include_str!("raster.wgsl"),
+                include_str!("general.wgsl"),
+                "fn word(i:u32)->u32 {return scene[i];}
+                fn enlarged()->bool {return false;}"
+            )),
             entry_point: Some("main"),
             compilation_options: Default::default(),
             cache: None,
@@ -237,8 +294,22 @@ impl Engine {
             })
         };
         let storage = BufferUsages::STORAGE | BufferUsages::COPY_DST;
-        let scene = buffer(SCENE + crate::RAM / 4, storage);
-        let bin = buffer(REFS + TILES + 9, storage | BufferUsages::COPY_SRC);
+        // Keep an exact shadow for both Wii memory banks without allocating
+        // the physical address gap. Fall back to inline uploads on small devices.
+        let size = crate::RAM + crate::wii::MEM2;
+        let limits = device.limits();
+        let texture_bytes = if wii
+            && (SCENE * 4 + size) as u64
+                <= limits
+                    .max_buffer_size
+                    .min(limits.max_storage_buffer_binding_size as u64)
+        {
+            size
+        } else {
+            crate::RAM
+        };
+        let scene = buffer(SCENE + texture_bytes / 4, storage);
+        let bin = buffer(REFS + HEAD, storage | BufferUsages::COPY_SRC);
         let fb = buffer(2 * PIXELS, storage | BufferUsages::COPY_SRC);
         let staging = buffer(2 * PIXELS, BufferUsages::COPY_DST | BufferUsages::MAP_READ);
         let group = device.create_bind_group(&BindGroupDescriptor {
@@ -262,12 +333,17 @@ impl Engine {
         let pack = device.create_compute_pipeline(&ComputePipelineDescriptor {
             label: Some("GX copy encoder"),
             layout: None,
-            module: &device.create_shader_module(include_wgsl!("efb_copy.wgsl")),
+            module: &module(concat!(
+                include_str!("efb_copy.wgsl"),
+                "@group(0) @binding(1) var<storage,read> native:array<u32>;
+                fn stored(at:vec2u)->u32 {return native[at.y*640u+at.x];}
+                fn deep(at:vec2u)->u32 {return native[337920u+at.y*640u+at.x];}"
+            )),
             entry_point: Some("main"),
             compilation_options: Default::default(),
             cache: None,
         });
-        let params = buffer(8, BufferUsages::UNIFORM | BufferUsages::COPY_DST);
+        let params = buffer(12, BufferUsages::UNIFORM | BufferUsages::COPY_DST);
         let packed = buffer(PIXELS, BufferUsages::STORAGE | BufferUsages::COPY_SRC);
         let pack_group = device.create_bind_group(&BindGroupDescriptor {
             label: Some("Native EFB copy"),
@@ -294,52 +370,56 @@ impl Engine {
                 (std::env::var_os("GCX_GPU_LIGHT").as_deref() != Some(std::ffi::OsStr::new("0")))
                     .then(|| xf::Transform::new(device, &scene, true))
             },
-            pressure: CopyPressure::default(),
-            depth_band: 0..0,
-            rgba_key: None,
-            rgba_bytes: vec![],
-            small_copy: None,
-            predict_depth: false,
-            depth_key: None,
-            depth_bytes: Vec::new(),
-            pack,
-            pack_group,
-            params,
-            packed,
-            texture_ram: vec![0; crate::RAM],
+            landings: Vec::new(),
+            idle: Vec::new(),
+            below: Vec::new(),
+            texture_ram: vec![0; texture_bytes],
             sampled: Vec::new(),
             device: device.clone(),
-            queue: queue.clone(),
-            pipeline,
-            module,
-            variants: Default::default(),
-            group,
-            scene,
-            bin,
-            fb,
-            staging,
+            enhanced: None,
+            runs: Default::default(),
+            shapes: None,
+            submit: Submitter::new(),
+            gpu: Arc::new(Gpu {
+                device: device.clone(),
+                queue: queue.clone(),
+                pipeline,
+                group,
+                pack,
+                pack_group,
+                params,
+                packed,
+                scene,
+                bin,
+                fb,
+                staging,
+            }),
+            scene_pool: Default::default(),
+            index_pool: Default::default(),
+            sent: None,
             scale: 1,
+            max_scale: supported_scale(&device.limits()),
+            denied_scale: None,
+            scale_note: None,
             scaled: None,
             resident: false,
             clear: None,
             overwritten: [0; 2],
             data: Vec::new(),
             uploaded: 0,
-            index: Vec::new(),
             tiles: tiles::Tiles::new(),
             prims: Vec::new(),
             refs: 0,
-            coverage: 0,
             hardware_triangles: 0,
+            batch_tiles: [0; 2],
             color_rows: Rows::empty(),
             depth_rows: Rows::empty(),
             textures: HashMap::new(),
             last: None,
-            lods: Vec::new(),
             elapsed_ns: 0,
             wait_ns: 0,
             readback_bytes: 0,
-            upload_bytes: 0,
+            upload_bytes: Default::default(),
             batches: 0,
             rendered: 0,
             failed: false,
@@ -355,52 +435,36 @@ impl Engine {
         self.textures.clear();
         self.last = None
     }
-    fn material(&mut self, s: &Program, levels: [u64; 2], ram: &[u8], tlut: &[u8]) -> Option<u32> {
-        if let Some((last, idx, lod)) = &self.last
-            && last == s
-        {
-            if levels == *lod {
-                return Some(*idx);
-            }
-            if let Some(&(_, ptr)) = self.lods.iter().find(|p| p.0 == levels) {
-                return Some(ptr);
-            }
-        } else {
-            self.lods.clear();
-        }
-        // A second binding is only needed when the enhanced image can
-        // use finer texels. Both versions use the same texture cache.
-        let finer = if levels[0] != levels[1] {
-            Some(self.pack_program(s, levels[1], ram, tlut, None)?)
-        } else {
-            None
-        };
-        let offset = self.pack_program(s, levels[0], ram, tlut, finer)?;
-        if self.lods.len() < 32 {
-            self.lods.push((levels, offset));
-        }
-        self.last = Some((*s, offset, levels));
-        Some(offset)
-    }
-    fn pack_program(
+    fn material(
         &mut self,
         s: &Program,
-        levels: u64,
-        ram: &[u8],
+        ram: Mem<'_>,
         tlut: &[u8],
-        finer: Option<u32>,
-    ) -> Option<u32> {
-        let mut resolved = *s;
-        resolved.select_levels(levels);
-        let mut m = resolved.0;
+    ) -> Option<(u32, enhanced::Draw)> {
+        if let Some((last, offset, draw)) = &self.last
+            && last == s
+        {
+            return Some((*offset, *draw));
+        }
+        let mut m = s.0;
+        if let Some((keep, flip)) = s.logic_masks() {
+            // The texture scale and Z bias are unused for this program.
+            m[5] |= material::LOGIC;
+            m[HEADER + 6] = keep;
+            m[12] = flip;
+        }
         // Only enhance the display pass for planar 4:2:0 video. Detect
         // two half-size chroma textures and a full-size intensity plane
         // independent of TEV stage order, addresses or disc identity.
         if self.scale > 1 {
             mark_video_planes(&mut m);
         }
-        for i in 0..m[7] as usize {
-            let d = 13 + i * 7;
+        let tail = crate::material::direct_words(&m);
+        let words = crate::material::program_words(&m);
+        for d in (HEADER..HEADER + STAGE * m[7] as usize)
+            .step_by(STAGE)
+            .chain((tail..words).step_by(8))
+        {
             let desc = m[d + 3];
             let base = m[d + 5];
             if base == u32::MAX {
@@ -417,7 +481,7 @@ impl Engine {
                 let ptr = if let Some(&v) = self.textures.get(&key) {
                     v
                 } else {
-                    if self.data.len() + size / 4 + m.len() + 45 > SCENE {
+                    if self.data.len() + size / 4 + m.len() + RECORD > SCENE {
                         return None;
                     }
                     let ptr = (self.data.len() * 4) as u32;
@@ -436,25 +500,39 @@ impl Engine {
                 m[d + 4] = m[d + 4] & 63 | ptr << 6
             }
             let (w, h, size) = layout(desc);
-            let len = ((desc as usize & 1023) + 1).div_ceil(w)
-                * ((desc as usize >> 10 & 1023) + 1).div_ceil(h)
-                * size;
+            // All levels a sample can select follow the base image.
+            let levels = if d < tail { m[d + 7] >> 24 } else { 0 };
+            let (mut width, mut height) =
+                ((desc as usize & 1023) + 1, (desc as usize >> 10 & 1023) + 1);
+            let mut len = 0;
+            for _ in 0..=levels {
+                len += width.div_ceil(w) * height.div_ceil(h) * size;
+                width = (width / 2).max(1);
+                height = (height / 2).max(1);
+            }
             if let Some(idx) = self.textures.get(&(base, len)) {
                 m[d + 5] = *idx;
                 continue;
             }
-            if self.data.len() + len / 4 + m.len() + 45 > SCENE {
+            if self.data.len() + len / 4 + m.len() + RECORD > SCENE {
                 return None;
             }
             let addr = base as usize;
-            if len >= 1024
+            let queued = self.awaits(&(addr..addr + len));
+            if (len >= 256 || queued)
                 && addr.is_multiple_of(4)
                 && let Some(bytes) = ram.get(addr..addr + len)
-                && let Some(ptr) = self.cached_texture(addr, bytes)
             {
-                self.textures.insert((base, len), ptr);
-                m[d + 5] = ptr;
-                continue;
+                if let Some(ptr) = self.cached_texture(addr, bytes) {
+                    self.textures.insert((base, len), ptr);
+                    m[d + 5] = ptr;
+                    continue;
+                }
+                if queued {
+                    // Only the GPU has these bytes. The caller submits the
+                    // earlier draws, which retires their texture versions.
+                    return None;
+                }
             }
             let ptr = self.data.len() as u32 * 4;
             if let Some(bytes) = ram.get(addr..addr + len) {
@@ -471,26 +549,81 @@ impl Engine {
             m[d + 5] = ptr;
             self.textures.insert((base, len), ptr);
         }
-        if self.data.len() + m.len() + 45 + usize::from(finer.is_some()) > SCENE {
+        if self.data.len() + m.len() + 16 + RECORD > SCENE {
             return None;
         }
-        if let Some(ptr) = finer {
-            // Host-only flag. The preceding word is the scaled binding.
-            m[5] |= 1 << 28;
-            self.data.push(ptr);
-        }
+        let enlarged = self.enlarge(&s.0, &mut m);
         let offset = self.data.len() as u32;
-        let words = 13 + 7 * m[7] as usize + if m[5] & (1 << 29) != 0 { 5 } else { 0 };
+        let key = enhanced::Key::of(&m).sampling(enlarged);
+        let shape = match &mut self.shapes {
+            Some(shapes) if self.scale > 1 && key.specializes() => shapes.number(&m[..words]),
+            _ => 0,
+        };
+        let draw = enhanced::Draw { key, shape };
         self.data.extend_from_slice(&m[..words]);
-        Some(offset)
+        self.last = Some((*s, offset, draw));
+        Some((offset, draw))
+    }
+    /// Point the stages which sample an unchanged EFB copy at its enlarged
+    /// version. The addresses go in front of the program in reverse order.
+    fn enlarge(&mut self, guest: &[u32], m: &mut [u32]) -> bool {
+        let Some(s) = self.scaled.as_mut().filter(|s| !s.details.is_empty()) else {
+            return false;
+        };
+        let count = m[7] as usize;
+        let mut fine = [0; 16];
+        let mut any = false;
+        for (i, fine) in fine[..count].iter_mut().enumerate() {
+            let d = HEADER + i * STAGE;
+            let (base, desc) = (guest[d + 5] as usize, guest[d + 3]);
+            // Only textures in the shadow are known to match guest RAM.
+            if guest[d + 5] == u32::MAX
+                || texture_offset(base, 4).is_none_or(|at| m[d + 5] as usize != SCENE * 4 + at)
+            {
+                continue;
+            }
+            if let Some(at) = s.details.find(base, desc) {
+                *fine = at;
+                m[d] |= material::ENLARGED;
+                any = true;
+            }
+        }
+        if any {
+            self.data.extend(fine[..count].iter().rev());
+        }
+        any
     }
     fn cached_texture(&mut self, addr: usize, bytes: &[u8]) -> Option<u32> {
-        let range = addr..addr + bytes.len();
-        let shadow = self.texture_ram.get_mut(range.clone())?;
-        let ptr = (SCENE * 4 + addr) as u32;
+        let at = texture_offset(addr, bytes.len())?;
+        let shadow = self.texture_ram.get(at..at + bytes.len())?;
         // Exact comparison covers DMA, JIT stores, texture copies and
         // restored states, even if a game reuses part of a larger image.
-        if shadow != bytes {
+        // Ranges of queued copies are already current on the GPU only.
+        let mut stale = [(0, 0); 8];
+        let mut n = 0;
+        let mut i = 0;
+        while i < bytes.len() {
+            let here = addr + i;
+            let mut end = bytes.len();
+            let mut queued = false;
+            for l in &self.landings {
+                if l.range.contains(&here) {
+                    queued = true;
+                    end = end.min(l.range.end - addr);
+                    break;
+                }
+                if l.range.start > here {
+                    end = end.min(l.range.start.saturating_sub(addr));
+                }
+            }
+            if !queued && shadow[i..end] != bytes[i..end] {
+                *stale.get_mut(n)? = (i, end);
+                n += 1;
+            }
+            i = end;
+        }
+        for &(i, end) in &stale[..n] {
+            let range = at + i..at + end;
             if self
                 .sampled
                 .iter()
@@ -499,16 +632,35 @@ impl Engine {
                 // An earlier primitive still needs the old version.
                 return None;
             }
-            shadow.copy_from_slice(bytes);
-            self.queue.write_buffer(&self.scene, u64::from(ptr), bytes);
-            self.upload_bytes += bytes.len() as u64;
         }
-        self.sampled.push(range);
-        Some(ptr)
+        for &(i, end) in &stale[..n] {
+            self.texture_ram[at + i..at + end].copy_from_slice(&bytes[i..end]);
+            if let Some(s) = &mut self.scaled {
+                s.details.touch(&(addr + i..addr + end));
+            }
+            let (gpu, new) = (self.gpu.clone(), bytes[i..end].to_vec());
+            self.submit.run(move || {
+                let at = (SCENE * 4 + at + i) as u64;
+                gpu.queue.write_buffer(&gpu.scene, at, &new)
+            });
+            self.upload_bytes.fetch_add((end - i) as u64, Relaxed);
+        }
+        self.sampled.push(at..at + bytes.len());
+        Some((SCENE * 4 + at) as u32)
+    }
+    /// Whether RAM in this range waits for a queued copy.
+    pub fn awaits(&self, range: &std::ops::Range<usize>) -> bool {
+        self.landings
+            .iter()
+            .any(|l| l.range.start < range.end && range.start < l.range.end)
     }
     #[cfg(test)]
     pub(crate) fn enable_transform(&mut self, lighting_only: bool) {
-        self.xf = Some(xf::Transform::new(&self.device, &self.scene, lighting_only));
+        self.xf = Some(xf::Transform::new(
+            &self.device,
+            &self.gpu.scene,
+            lighting_only,
+        ));
     }
     pub fn can_transform(&self) -> bool {
         self.last.is_some() && self.xf.as_ref().is_some_and(|x| x.has_room())
@@ -516,50 +668,45 @@ impl Engine {
     pub fn triangle_offset(&self) -> u32 {
         *self.prims.last().unwrap() as u32
     }
-    pub fn repeat(&mut self, tri: &[u32; 45], ram: &[u8], tlut: &[u8]) -> bool {
-        if self.failed || self.refs + TILES > REFS || self.data.len() + 45 > SCENE {
-            return false;
-        }
-        let Some((program, offset, levels)) = &self.last else {
+    /// Queue another triangle of the current draw with the same material.
+    pub fn repeat(&mut self, tri: &[u32]) -> bool {
+        let Some((_, offset, draw)) = self.last else {
             return false;
         };
-        let level = program.pixel_levels(tri, self.scale);
-        let ptr = if *levels == level {
-            *offset
-        } else if let Some(&(_, ptr)) = self.lods.iter().find(|p| p.0 == level) {
-            ptr
-        } else {
-            // The GX registers did not change. Resolve only the new mip
-            // combination and reuse this draw's already computed gradients.
-            let program = *program;
-            let Some(ptr) = self.material(&program, level, ram, tlut) else {
-                return false;
-            };
-            ptr
-        };
-        self.bin_triangle(tri, ptr)
+        self.has_room() && self.bin_triangle(tri, offset, draw)
     }
-    pub fn enqueue(&mut self, tri: &[u32; 45], mat: &Program, ram: &[u8], tlut: &[u8]) -> bool {
-        if self.failed || self.refs + TILES > REFS || self.data.len() + 45 > SCENE {
+    fn has_room(&self) -> bool {
+        !self.failed
+            && self.refs + self.prims.len() + TILES < REFS
+            && self.data.len() + RECORD <= SCENE
+    }
+    pub fn enqueue(&mut self, tri: &[u32], mat: &Program, ram: Mem<'_>, tlut: &[u8]) -> bool {
+        if !self.has_room() {
             return false;
         }
-        let Some(offset) = self.material(mat, mat.pixel_levels(tri, self.scale), ram, tlut) else {
+        let Some((offset, draw)) = self.material(mat, ram, tlut) else {
             return false;
         };
-        self.bin_triangle(tri, offset)
+        self.bin_triangle(tri, offset, draw)
     }
-    fn bin_triangle(&mut self, tri: &[u32; 45], offset: u32) -> bool {
-        if self.scale == 4 && self.coverage != 3 {
-            self.coverage |= Self::coverage(&self.data[offset as usize..]);
-        }
+    fn bin_triangle(&mut self, tri: &[u32], offset: u32, draw: enhanced::Draw) -> bool {
         let pos = self.data.len();
+        if self.scale > 1 {
+            self.runs
+                .push(self.prims.len() as u32, draw, tri[21], tri[22]);
+        }
         self.prims.push(pos);
         let flags = self.data[offset as usize + 5];
-        if flags >> 31 != 0 {
-            self.data.extend_from_slice(tri);
+        let words = if flags & material::PROJECTIVE != 0 {
+            RECORD
+        } else if flags & material::UPPER_COORDS != 0 {
+            69
+        } else if flags & material::SECONDARY != 0 {
+            45
         } else {
-            self.data.extend_from_slice(&tri[..24]);
-        }
+            24
+        };
+        self.data.extend_from_slice(&tri[..words]);
         self.data[pos + 23] = offset;
         let (a, b) = (tri[21], tri[22]);
         self.color_rows.include(a, b);
@@ -570,27 +717,22 @@ impl Engine {
         let x1 = (b & 65535).div_ceil(8);
         let y0 = (a >> 16) / 8;
         let y1 = (b >> 16).div_ceil(8);
+        self.batch_tiles[0] = self.batch_tiles[0].max(x1);
+        self.batch_tiles[1] = self.batch_tiles[1].max(y1);
         self.refs += ((x1 - x0) * (y1 - y0)) as usize;
         self.tiles.push(tri, pos);
         true
     }
     pub fn invalidate_frame(&mut self) {
-        self.pressure = CopyPressure::default();
+        // Copies of an abandoned timeline still define the GPU's textures.
+        self.land(None, true);
         self.color_rows = Rows::empty();
         self.depth_rows = Rows::empty();
-        self.rgba_key = None;
-        self.small_copy = None;
-        self.depth_band = 0..0;
-        self.depth_key = None;
         self.resident = false;
         self.clear = None;
         self.scaled = None
     }
     pub fn clear_rect(&mut self, [x, y, w, h]: [usize; 4], color: u32, z: u32) {
-        self.rgba_key = None;
-        self.small_copy = None;
-        self.depth_band = 0..0;
-        self.depth_key = None;
         // Multiple clears between submissions are rare. In that case the
         // next batch starts with the already-cleared host planes.
         if self.clear.is_some() {
@@ -605,300 +747,278 @@ impl Engine {
             ])
         }
     }
+    /// Hand the pending batch to the submission thread. The last batch before
+    /// a barrier gives its scene away, earlier ones keep it for later draws.
     fn dispatch(
         &mut self,
         efb: &mut [u32],
         depth: &mut [u32],
         color: &std::ops::Range<u32>,
         z_rows: &std::ops::Range<u32>,
-        transfer: Option<Transfer<'_>>,
+        transfer: Option<(Transfer, Mem<'_>)>,
+        last: bool,
     ) -> Result<(), String> {
-        if self.scale > 1 && self.scaled.is_none() {
+        if self.scale > 1 && self.scaled.is_none() && self.denied_scale != Some(self.scale) {
             self.init_scaled(efb, depth)
         }
-        let draw = !self.prims.is_empty() || self.clear.is_some();
-        let hardware = matches!(self.coverage, 1 | 2)
-            && self.prims.len() >= 1024
-            && self.overwritten == [0, 0]
-            && self.refs + self.prims.len() <= REFS
-            && self.scaled.as_ref().is_some_and(|s| s.k == 4);
-        let plane = (PIXELS * 4) as u64;
-        let mut encoder = self.device.create_command_encoder(&Default::default());
-        // A small texture read only needs the intersecting native tiles.
-        // Render them before the read fence, then finish the rest of the
-        // EFB in queue order while the guest resumes. Display copies still
-        // wait on the whole native draw.
-        let band = transfer.as_ref().and_then(Transfer::depth_band);
-        let early = transfer
-            .as_ref()
-            .filter(|t| draw && t.format != 16 && t.dst.len() <= 64 && self.prims.len() >= 512)
-            .map(|t| {
-                let [x, y, w, h] = t.rect.map(|v| v as u32);
-                if band.is_some() {
-                    [0, y / 8, 80, (y + h).div_ceil(8)]
-                } else {
-                    [x / 8, y / 8, (x + w).div_ceil(8), (y + h).div_ceil(8)]
-                }
+        // A copy into a texture also gets a version from the enhanced picture.
+        let enlarged = transfer.as_ref().and_then(|(t, _)| {
+            let s = self.scaled.as_mut()?;
+            let depth = t.pixel_format & 7 == 3;
+            let able = t.format != 16
+                && !depth
+                && self.enhanced.as_ref().is_some_and(|(_, p)| p.can_pack());
+            let at = s.details.store(t.dest..t.dest + t.len, t.stride, able)?;
+            let k = s.target.k;
+            let [x, y, w, h] = t.rect.map(|v| v as u32 * k);
+            let words = t.stride as u32 / 4 * k;
+            Some(enhanced::Enlarge {
+                params: [
+                    x,
+                    y,
+                    w,
+                    h,
+                    t.format,
+                    t.step as u32,
+                    words,
+                    t.pixel_format,
+                    at as u32 / 4,
+                    0,
+                    0,
+                    0,
+                ],
+                groups: [words.div_ceil(64), (t.len / t.stride) as u32 * k],
             })
-            .filter(|[a, b, c, d]| a < c && b < d && (band.is_some() || (c - a) * (d - b) <= 16));
-        let mut rows = 0;
-        if draw {
-            self.rgba_key = None;
-            self.small_copy = None;
-            self.depth_band = 0..0;
-            self.depth_key = None;
-            // Dispatch the union of pending clear and draw rows. The
-            // native dirty range can also include earlier submissions.
-            rows = self
-                .color_rows
-                .hi
-                .max(self.clear.map_or(0, |c| c[1] >> 16))
-                .div_ceil(8);
-            self.index.clear();
-            self.index.resize(TILES + 1, 0);
-            self.index.extend(self.clear.take().unwrap_or_default());
-            self.index.extend(self.overwritten);
-            let [a, b, c, d] = early.unwrap_or_default();
-            self.index.extend([a | (b << 16), c | (d << 16)]);
-            self.tiles.begin_pack(&mut self.index);
-            self.queue.write_buffer(
-                &self.scene,
-                (self.uploaded * 4) as u64,
-                bytemuck::cast_slice(&self.data[self.uploaded..]),
-            );
-            self.tiles.finish_pack(&mut self.index);
-            if hardware {
-                self.index.extend(self.prims.iter().map(|&p| p as u32));
+        });
+        let planes = (!self.resident).then(|| (efb.to_vec(), depth.to_vec()));
+        let clear = self.clear.take();
+        let draw = (!self.prims.is_empty() || clear.is_some()).then(|| {
+            // Dirty rows also track previous batches awaiting CPU reads.
+            // Only primitives and clears in this submission need shading.
+            let [mut cols, mut rows] = self.batch_tiles;
+            if let Some([_, end, ..]) = clear {
+                cols = cols.max((end & 65535).div_ceil(8));
+                rows = rows.max((end >> 16).div_ceil(8));
             }
-            self.queue
-                .write_buffer(&self.bin, 0, bytemuck::cast_slice(&self.index));
-            if let Some(xf) = &mut self.xf {
-                self.upload_bytes += xf.dispatch(&self.queue, &mut encoder);
-            }
-            if !self.resident {
-                self.queue
-                    .write_buffer(&self.fb, 0, bytemuck::cast_slice(efb));
-                self.queue
-                    .write_buffer(&self.fb, plane, bytemuck::cast_slice(depth));
-            }
-            {
-                let mut pass = encoder.begin_compute_pass(&Default::default());
-                pass.set_pipeline(&self.pipeline);
-                pass.set_bind_group(0, &self.group, &[]);
-                if let Some([a, b, c, d]) = early {
-                    // The extra group marks full-width early bands.
-                    pass.dispatch_workgroups(if c - a == 80 { 81 } else { c - a }, d - b, 1);
-                } else {
-                    pass.dispatch_workgroups(80, rows, 1);
+            let mut index = self.index_pool.take();
+            index.resize(TILES + 1, 0);
+            index.extend(clear.unwrap_or_default());
+            index.push(self.scale);
+            let index = self.tiles.pack(index);
+            let from = self.uploaded;
+            let scene = if last {
+                std::mem::replace(&mut self.data, self.scene_pool.take())
+            } else {
+                let mut words = self.scene_pool.take();
+                words.extend_from_slice(&self.data[from..]);
+                words
+            };
+            let scaled = self.scaled.as_ref().zip(self.enhanced.as_ref());
+            let enhanced = scaled.map(|(s, (pipelines, _))| {
+                // A copy which clears its whole rectangle hides draws inside it.
+                let [first, end] = self.overwritten;
+                if enlarged.is_none()
+                    && end != 0
+                    && first == 0
+                    && self.batch_tiles[0] * 8 <= end & 65535
+                    && self.batch_tiles[1] * 8 <= end >> 16
+                {
+                    self.runs.clear();
                 }
+                self.hardware_triangles += self.prims.len() as u64;
+                let mut prims = self.index_pool.take();
+                prims.extend(self.prims.iter().map(|&p| p as u32));
+                let runs = std::mem::take(&mut self.runs);
+                (s.target.clone(), pipelines.clone(), runs, prims)
+            });
+            Draw {
+                groups: [cols, rows],
+                clear,
+                index,
+                scene: Arc::new(scene),
+                from: if last { from } else { 0 },
+                at: (from * 4) as u64,
+                xf: self
+                    .xf
+                    .as_mut()
+                    .and_then(|xf| xf.batch(self.scene_pool.take())),
+                enhanced,
             }
-            self.upload_bytes += ((self.data.len() - self.uploaded + self.index.len()) * 4) as u64;
-        }
+        });
         let colors = self.color_rows.consume(color);
         let z = self.depth_rows.consume(z_rows);
         let color_bytes = (colors.len() * 4) as u64;
         let z_bytes = (z.len() * 4) as u64;
-        if color_bytes != 0 {
-            encoder.copy_buffer_to_buffer(
-                &self.fb,
-                (colors.start * 4) as u64,
-                &self.staging,
-                0,
-                color_bytes,
-            );
-        }
-        if z_bytes != 0 {
-            encoder.copy_buffer_to_buffer(
-                &self.fb,
-                plane + (z.start * 4) as u64,
-                &self.staging,
-                color_bytes,
-                z_bytes,
-            )
-        }
-        // RGB565 and the upper 16 bits of Z have the same tiled layout.
-        // Keep the extra plane private until a matching guest copy arrives.
-        let mut paired = false;
-        let packed_bytes = if let Some(range) = &band {
-            let bytes = range.len() as u64 * 640 * 4;
-            encoder.copy_buffer_to_buffer(
-                &self.fb,
-                plane + range.start as u64 * 640 * 4,
-                &self.staging,
-                0,
-                bytes,
-            );
-            bytes
-        } else if let Some(t) = &transfer {
+        let bytes = color_bytes + z_bytes;
+        // Only a readback can fail in a way which still needs the scene.
+        self.sent = draw
+            .as_ref()
+            .filter(|_| bytes != 0)
+            .map(|d| d.scene.clone());
+        let transfer = transfer.map(|(t, ram)| {
             let [x, y, w, h] = t.rect;
             let words = t.stride / 4;
-            let rows = t.dst.len() / t.stride;
-            if t.format == 4 && t.pixel_format != 3 && t.dst.len() <= PIXELS * 2 {
-                self.depth_key = Some(CopyKey {
-                    rect: t.rect,
-                    step: t.step,
-                    format: 11,
-                    pixel: 3,
-                    stride: t.stride,
-                    len: t.dst.len(),
+            let size = (t.len as u64).next_power_of_two().max(4096);
+            let buffer = self
+                .idle
+                .iter()
+                .position(|b| b.size() == size)
+                .map(|i| self.idle.swap_remove(i))
+                .unwrap_or_else(|| {
+                    self.device.create_buffer(&BufferDescriptor {
+                        label: Some("EFB copy"),
+                        size,
+                        usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+                        mapped_at_creation: false,
+                    })
                 });
-                paired = self.predict_depth;
-                self.predict_depth = false;
-                self.depth_bytes.clear();
-            }
+            let (submitted, submission) = sync_channel(1);
+            let range = t.dest..t.dest + t.len;
+            self.landings.push(Landing {
+                before: (t.format == 16).then(|| {
+                    let mut old = self.below.pop().unwrap_or_default();
+                    old.clear();
+                    old.extend_from_slice(&ram[range.clone()]);
+                    old
+                }),
+                range,
+                buffer: buffer.clone(),
+                submission,
+            });
             let params = [
                 x as u32,
                 y as u32,
                 w as u32,
                 h as u32,
-                t.format
-                    | if paired {
-                        (t.dst.len() as u32 / 4) << 8
-                    } else {
-                        0
-                    },
+                t.format,
                 t.step as u32,
                 words as u32,
                 t.pixel_format,
+                0,
+                0,
+                0,
+                0,
             ];
-            self.queue
-                .write_buffer(&self.params, 0, bytemuck::cast_slice(&params));
-            {
-                let mut pass = encoder.begin_compute_pass(&Default::default());
-                pass.set_pipeline(&self.pack);
-                pass.set_bind_group(0, &self.pack_group, &[]);
-                pass.dispatch_workgroups(words.div_ceil(64) as u32, rows as u32, 1);
+            let groups = [words.div_ceil(64) as u32, (t.len / t.stride) as u32];
+            let at = (SCENE * 4 + texture_offset(t.dest, t.len).unwrap()) as u64;
+            (params, groups, at, t.len as u64, buffer, submitted)
+        });
+        let enlarged = enlarged
+            .zip(self.scaled.as_ref().zip(self.enhanced.as_ref()))
+            .map(|(copy, (s, (pipelines, _)))| (copy, s.target.clone(), pipelines.clone()));
+        self.resident = true;
+        let gpu = self.gpu.clone();
+        let (scene_pool, index_pool) = (self.scene_pool.clone(), self.index_pool.clone());
+        let upload_bytes = self.upload_bytes.clone();
+        let (z_start, color_start) = ((z.start * 4) as u64, (colors.start * 4) as u64);
+        let (done, result) = sync_channel(1);
+        self.submit.run(move || {
+            let queue = &gpu.queue;
+            let plane = (PIXELS * 4) as u64;
+            let mut encoder = gpu.device.create_command_encoder(&Default::default());
+            if let Some((color, depth)) = planes {
+                queue.write_buffer(&gpu.fb, 0, bytemuck::cast_slice(&color));
+                queue.write_buffer(&gpu.fb, plane, bytemuck::cast_slice(&depth));
             }
-            let bytes = t.dst.len() as u64 * if paired { 2 } else { 1 };
-            encoder.copy_buffer_to_buffer(&self.packed, 0, &self.staging, 0, bytes);
-            bytes
-        } else {
-            0
-        };
-        // Only native samples are visible to the guest. Keep the 4x
-        // draws from prefixes and texture copies queued in FIFO order.
-        // Explicit sync and display transfers drain the queue, as do
-        // the limits on saved bins and retained scene space.
-        // A paired copy already covers both planes. Start the enhanced
-        // work immediately behind its native fence so it can overlap
-        // subsequent CPU work instead of accumulating at scanout.
-        // For a scanline probe the rest of the native tiles already
-        // follow its early fence. Run their scaled pass directly behind
-        // them, in parallel with CPU preparation of the next batch.
-        // A native texture read without a draw must not launch the
-        // enhanced backlog in front of the next native read. It does not
-        // need a new bin buffer either.
-        let defer = (draw || transfer.is_some())
-            && (!self.pressure.overlap || transfer.is_some())
-            && band.is_none()
-            && !paired
-            && !hardware
-            && self.data.len() < SCENE / 2
-            && transfer
-                .as_ref()
-                .map_or_else(|| color.is_empty() && z_rows.is_empty(), |t| t.format != 16)
-            && self
-                .scaled
-                .as_ref()
-                .is_some_and(|s| s.k == 4 && s.pending < 6);
-        if defer && draw {
-            let s = self.scaled.as_mut().unwrap();
-            let bytes = (self.index.len() * 4) as u64;
-            if s.deferred
-                .get(s.pending)
-                .is_none_or(|(buf, _, _)| buf.size() < bytes)
-            {
-                let buf = self.device.create_buffer(&BufferDescriptor {
-                    label: Some("GX ordered copy bins"),
-                    size: bytes.next_power_of_two(),
-                    usage: BufferUsages::COPY_DST | BufferUsages::STORAGE,
-                    mapped_at_creation: false,
-                });
-                let group = self.device.create_bind_group(&BindGroupDescriptor {
-                    label: None,
-                    layout: &s.pipeline.get_bind_group_layout(0),
-                    entries: &[
-                        BindGroupEntry {
-                            binding: 0,
-                            resource: self.scene.as_entire_binding(),
-                        },
-                        BindGroupEntry {
-                            binding: 1,
-                            resource: buf.as_entire_binding(),
-                        },
-                        BindGroupEntry {
-                            binding: 2,
-                            resource: s.fb.as_entire_binding(),
-                        },
-                    ],
-                });
-                s.deferred.truncate(s.pending);
-                s.deferred.push((buf, group, 0));
+            if let Some(d) = draw {
+                let scene = &d.scene[d.from..];
+                let mut words = scene.len();
+                queue.write_buffer(&gpu.scene, d.at, bytemuck::cast_slice(scene));
+                scene_pool.release(d.scene);
+                if let Some(xf) = d.xf {
+                    xf.encode(queue, &mut encoder);
+                    words += xf.data.len();
+                    scene_pool.give(xf.data);
+                }
+                let mut index = d.index.wait();
+                if let Some((.., prims)) = &d.enhanced {
+                    index.extend_from_slice(prims);
+                }
+                queue.write_buffer(&gpu.bin, 0, bytemuck::cast_slice(&index));
+                words += index.len();
+                index_pool.give(index);
+                upload_bytes.fetch_add(words as u64 * 4, Relaxed);
+                {
+                    let mut pass = encoder.begin_compute_pass(&Default::default());
+                    pass.set_pipeline(&gpu.pipeline);
+                    pass.set_bind_group(0, &gpu.group, &[]);
+                    pass.dispatch_workgroups(d.groups[0], d.groups[1], 1);
+                }
+                // The picture shares the scene and tile buffers, so it has to
+                // go ahead of the next queue write.
+                if let Some((target, pipelines, runs, prims)) = d.enhanced {
+                    let mut pipelines = pipelines.lock().unwrap();
+                    target.encode(&mut encoder, &mut pipelines, d.clear, &runs);
+                    index_pool.give(prims);
+                }
             }
-            let (buf, _, height) = &mut s.deferred[s.pending];
-            *height = rows;
-            encoder.copy_buffer_to_buffer(&self.bin, 0, buf, 0, bytes);
-            s.pending += 1;
-        }
-        // For a prefix without CPU reads, the native and enhanced passes
-        // can share one submission. Only an actual read needs an early fence.
-        let mut commands = Some(encoder);
-        let pending = if color_bytes + z_bytes + packed_bytes != 0 {
-            let submission = self.queue.submit([commands.take().unwrap().finish()]);
-            let slice = self.staging.slice(..color_bytes + z_bytes + packed_bytes);
-            let (done, result) = std::sync::mpsc::sync_channel(1);
-            slice.map_async(MapMode::Read, move |r| {
-                let _ = done.send(r);
-            });
-            Some((slice, result, submission))
-        } else {
-            None
-        };
-
-        if early.is_some() {
-            let encoder = commands
-                .get_or_insert_with(|| self.device.create_command_encoder(&Default::default()));
-            let mut pass = encoder.begin_compute_pass(&Default::default());
-            pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &self.group, &[]);
-            pass.dispatch_workgroups(80, rows, 1);
-        }
-        // Only native rows are visible to the CPU. Submit enhanced work
-        // after their copy, ahead of the next queue write or XFB snapshot.
-        // FIFO order protects the shared scene and tile buffers.
-        if !defer
-            && let Some(s) = &mut self.scaled
-            && (draw || s.pending != 0)
-        {
-            let encoder = commands
-                .get_or_insert_with(|| self.device.create_command_encoder(&Default::default()));
-            for (_, group, height) in &s.deferred[..s.pending] {
-                let mut pass = encoder.begin_compute_pass(&Default::default());
-                pass.set_pipeline(&s.pipeline);
-                pass.set_bind_group(0, group, &[]);
-                pass.dispatch_workgroups(80 * s.k, height * s.k, 1);
+            if color_bytes != 0 {
+                encoder.copy_buffer_to_buffer(&gpu.fb, color_start, &gpu.staging, 0, color_bytes);
             }
-            s.pending = 0;
-            if hardware {
-                let v = s.hardware.get_or_insert_with(|| {
-                    visibility::Visibility::new(&self.device, &self.scene, &self.bin, &s.fb, s.k)
-                });
-                v.encode(encoder, s.k, self.prims.len() as u32);
-                self.hardware_triangles += self.prims.len() as u64;
-            } else if draw {
-                let mut pass = encoder.begin_compute_pass(&Default::default());
-                pass.set_pipeline(&s.pipeline);
-                pass.set_bind_group(0, &s.group, &[]);
-                pass.dispatch_workgroups(80 * s.k, rows * s.k, 1)
+            if z_bytes != 0 {
+                encoder.copy_buffer_to_buffer(
+                    &gpu.fb,
+                    plane + z_start,
+                    &gpu.staging,
+                    color_bytes,
+                    z_bytes,
+                )
             }
-        }
-        if let Some(encoder) = commands {
-            self.queue.submit([encoder.finish()]);
-        }
-        let Some((slice, result, submission)) = pending else {
-            self.resident = true;
+            if let Some((params, groups, at, bytes, buffer, _)) = &transfer {
+                queue.write_buffer(&gpu.params, 0, bytemuck::cast_slice(params));
+                {
+                    let mut pass = encoder.begin_compute_pass(&Default::default());
+                    pass.set_pipeline(&gpu.pack);
+                    pass.set_bind_group(0, &gpu.pack_group, &[]);
+                    pass.dispatch_workgroups(groups[0], groups[1], 1);
+                }
+                // Every draw of this batch has sampled its textures. Later
+                // ones see the copy without a round trip through guest RAM.
+                encoder.copy_buffer_to_buffer(&gpu.packed, 0, &gpu.scene, *at, *bytes);
+                encoder.copy_buffer_to_buffer(&gpu.packed, 0, buffer, 0, *bytes);
+            }
+            if let Some((copy, target, pipelines)) = enlarged {
+                let pipelines = pipelines.lock().unwrap();
+                target.enlarge(queue, &mut encoder, &pipelines, &copy);
+            }
+            let id = queue.submit([encoder.finish()]);
+            if let Some((.., bytes, buffer, submitted)) = transfer {
+                buffer.slice(..bytes).map_async(MapMode::Read, |_| {});
+                let _ = submitted.send(id.clone());
+            }
+            if bytes != 0 {
+                let (mapped, map) = sync_channel(1);
+                gpu.staging
+                    .slice(..bytes)
+                    .map_async(MapMode::Read, move |r| drop(mapped.send(r)));
+                let _ = done.send((id, map));
+            }
+        });
+        if bytes == 0 {
             return Ok(());
-        };
+        }
+        let wait = std::time::Instant::now();
+        let (id, map) = result.recv().map_err(|_| "GPU submission failed")?;
+        self.wait_ns += wait.elapsed().as_nanos() as u64;
+        self.wait(id)?;
+        map.recv()
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+        self.readback_bytes += bytes;
+        {
+            let slice = self.gpu.staging.slice(..bytes);
+            let mapped = slice.get_mapped_range().map_err(|e| e.to_string())?;
+            let (rgb, values) = bytemuck::cast_slice(&mapped).split_at(colors.len());
+            efb[colors].copy_from_slice(rgb);
+            depth[z].copy_from_slice(values);
+        }
+        self.gpu.staging.unmap();
+        if let Some(scene) = self.sent.take() {
+            self.scene_pool.release(scene);
+        }
+        Ok(())
+    }
+    fn wait(&mut self, submission: SubmissionIndex) -> Result<(), String> {
         let wait = std::time::Instant::now();
         self.device
             .poll(PollType::Wait {
@@ -906,105 +1026,117 @@ impl Engine {
                 timeout: None,
             })
             .map_err(|e| e.to_string())?;
-        result
-            .recv()
-            .map_err(|e| e.to_string())?
-            .map_err(|e| e.to_string())?;
-        {
-            self.wait_ns += wait.elapsed().as_nanos() as u64;
-            self.readback_bytes += color_bytes + z_bytes + packed_bytes;
-            let mapped = slice.get_mapped_range().map_err(|e| e.to_string())?;
-            if let Some(mut t) = transfer {
-                if let Some(range) = band {
-                    depth[range.start * 640..range.end * 640]
-                        .copy_from_slice(bytemuck::cast_slice(&mapped));
-                    self.depth_band = range;
-                    t.pack_depth(depth);
-                } else {
-                    let (requested, extra) = mapped.split_at(t.dst.len());
-                    t.dst.copy_from_slice(requested);
-                    if paired {
-                        self.depth_bytes.extend_from_slice(extra);
-                    }
-                }
-            } else {
-                let (rgb, values) = bytemuck::cast_slice(&mapped).split_at(colors.len());
-                efb[colors].copy_from_slice(rgb);
-                depth[z].copy_from_slice(values);
-            }
-        }
-        self.staging.unmap();
-        self.resident = true;
+        self.wait_ns += wait.elapsed().as_nanos() as u64;
         Ok(())
     }
+    /// Store finished copies in guest RAM. The hardware promises them to the
+    /// CPU from the next draw done or token on. Display copies can take until
+    /// the end of the field, as only the video interface reads those. Without
+    /// RAM the copies only reach the shadow of the GPU's texture memory.
+    pub fn land(&mut self, mut ram: Option<&mut MemMut<'_>>, mut display: bool) {
+        if self.landings.is_empty() || !display && self.landings.iter().all(|l| l.before.is_some())
+        {
+            return;
+        }
+        // Overlapping copies have to land in order.
+        display |= self.landings.iter().enumerate().any(|(i, a)| {
+            self.landings[..i].iter().any(|b| {
+                a.before.is_some() != b.before.is_some()
+                    && a.range.start < b.range.end
+                    && b.range.start < a.range.end
+            })
+        });
+        let begin = std::time::Instant::now();
+        let (now, later): (Vec<_>, Vec<_>) = std::mem::take(&mut self.landings)
+            .into_iter()
+            .partition(|l| display || l.before.is_none());
+        self.landings = later;
+        let result = now
+            .last()
+            .unwrap()
+            .submission
+            .recv()
+            .map_err(|_| "GPU submission failed".to_string())
+            .and_then(|id| {
+                self.wait_ns += begin.elapsed().as_nanos() as u64;
+                self.wait(id)
+            })
+            .and_then(|()| {
+                now.into_iter()
+                    .try_for_each(|l| self.land_one(l, ram.as_deref_mut()))
+            });
+        if let Err(e) = result {
+            self.failed = true;
+            self.fault = Some(format!(
+                "GPU readback failed ({e}). Reload a known good state before resuming."
+            ));
+        }
+        self.elapsed_ns += begin.elapsed().as_nanos() as u64;
+    }
+    fn land_one(&mut self, l: Landing, ram: Option<&mut MemMut<'_>>) -> Result<(), String> {
+        let len = l.range.len();
+        {
+            let data = l
+                .buffer
+                .slice(..len as u64)
+                .get_mapped_range()
+                .map_err(|e| e.to_string())?;
+            let at = texture_offset(l.range.start, len).unwrap();
+            self.texture_ram[at..at + len].copy_from_slice(&data);
+            if let Some(ram) = ram {
+                let dst = &mut ram[l.range.clone()];
+                match &l.before {
+                    // The CPU may have drawn on top of the new picture.
+                    Some(before) if before[..] != dst[..] => {
+                        for ((d, old), new) in dst
+                            .as_chunks_mut::<4>()
+                            .0
+                            .iter_mut()
+                            .zip(before.as_chunks::<4>().0)
+                            .zip(data.as_chunks::<4>().0)
+                        {
+                            if d == old {
+                                *d = *new;
+                            }
+                        }
+                    }
+                    _ => dst.copy_from_slice(&data),
+                }
+                if let Some(s) = &mut self.scaled {
+                    for c in &mut s.copies {
+                        c.refresh(&l.range, ram.view());
+                    }
+                }
+            }
+        }
+        self.readback_bytes += len as u64;
+        l.buffer.unmap();
+        self.idle.push(l.buffer);
+        self.below.extend(l.before);
+        Ok(())
+    }
+    /// Triangles worth a submission before the next copy barrier.
+    pub const PREFIX: usize = 1536;
     // Start a large draw while the guest is still producing subsequent
     // geometry. Keep texture snapshots and LOD pointers live until the
     // original copy barrier. Only newly appended words need uploading.
-    fn coverage(m: &[u32]) -> u8 {
-        let mode = m[4];
-        // All triangles must replace RGB and agree on whether to
-        // replace alpha. A conditional alpha test could expose an
-        // earlier triangle, as could texture-controlled depth.
-        let alpha = m[6];
-        let always = alpha == 0 || (alpha >> 16 == 0x3f || alpha >> 16 == 0x7f);
-        if always && m[5] & 0xc1f == 0x17 && mode & 1 == 0 && (mode & 8 != 0 || mode & 65535 == 0) {
-            if mode & 0x2000010 == 0x2000010 { 2 } else { 1 }
-        } else {
-            3
-        }
-    }
-    // A material boundary may need another enhanced render pass. Avoid
-    // splitting small batches for the visibility fast path. Explicit copy
-    // and synchronization barriers still submit immediately.
-    pub fn prefix_limit(&self) -> usize {
-        match self.scale {
-            4 if self.pressure.overlap => CopyPressure::EARLY,
-            4 => 8192,
-            _ => 3072,
-        }
-    }
-    pub fn split(&mut self, program: &Program, efb: &mut [u32], depth: &mut [u32]) {
-        if self.scale == 4
-            && self.prims.len() >= 4096
-            && self.coverage != 3
-            && self.coverage != Self::coverage(&program.0)
-        {
-            self.submit_prefix(efb, depth, 4096);
-        }
-    }
     pub fn submit_prefix(&mut self, efb: &mut [u32], depth: &mut [u32], min: usize) {
         if self.failed || self.prims.len() < min {
             return;
         }
         let start = std::time::Instant::now();
-        if let Err(e) = self.dispatch(efb, depth, &(0..0), &(0..0), None) {
+        if let Err(e) = self.dispatch(efb, depth, &(0..0), &(0..0), None, false) {
             self.failed = true;
             self.fault = Some(e);
             return;
         }
-        self.pressure.prefix += self.prims.len();
         self.rendered += self.prims.len() as u64;
         self.batches += 1;
         self.elapsed_ns += start.elapsed().as_nanos() as u64;
         self.uploaded = self.data.len();
         self.clear_bins();
     }
-    fn end_copy(&mut self) {
-        if self.scaled.as_ref().is_some_and(|s| s.pending != 0) && !self.failed {
-            // Keep the append-only geometry and sampled texture ranges
-            // live, even when the CPU reuses a texture address immediately.
-            self.uploaded = self.data.len();
-            self.overwritten = [0; 2];
-            self.invalidate();
-            self.clear_bins();
-        } else {
-            self.discard();
-        }
-    }
     pub fn discard(&mut self) {
-        if let Some(s) = &mut self.scaled {
-            s.pending = 0;
-        }
         self.data.clear();
         self.uploaded = 0;
         self.sampled.clear();
@@ -1013,8 +1145,9 @@ impl Engine {
         self.clear_bins();
     }
     fn clear_bins(&mut self) {
-        self.coverage = 0;
         self.prims.clear();
+        self.runs.clear();
+        self.batch_tiles = [0; 2];
         if let Some(xf) = &mut self.xf {
             xf.reset()
         }
@@ -1023,6 +1156,11 @@ impl Engine {
     }
     pub fn flush(&mut self, efb: &mut [u32], depth: &mut [u32]) {
         self.sync(efb, depth, 0..528, 0..528, None)
+    }
+    /// Submit everything so that later draws start a new scene. The planes
+    /// stay on the GPU.
+    pub fn barrier(&mut self, efb: &mut [u32], depth: &mut [u32]) {
+        self.sync(efb, depth, 0..0, 0..0, None)
     }
     pub fn copy_rows(
         &mut self,
@@ -1043,96 +1181,24 @@ impl Engine {
             self.sync(efb, depth, rows, 0..0, None)
         }
     }
-    pub fn encode_copy(&mut self, efb: &mut [u32], depth: &mut [u32], t: Transfer<'_>) -> bool {
+    /// Queue a copy of the EFB. Guest RAM receives it in `land`.
+    pub fn encode_copy(
+        &mut self,
+        efb: &mut [u32],
+        depth: &mut [u32],
+        t: Transfer,
+        ram: Mem<'_>,
+    ) -> bool {
         if self.failed
-            || t.dst.is_empty()
-            || t.dst.len() > PIXELS * 4
+            || t.len == 0
+            || t.len > PIXELS * 4
+            || !(t.dest | t.len).is_multiple_of(4)
+            || texture_offset(t.dest, t.len).is_none_or(|at| at + t.len > self.texture_ram.len())
             || self.prims.is_empty() && !self.resident
         {
             return false;
         }
-        if let Some(range) = t.depth_band() {
-            if self.prims.is_empty()
-                && self.clear.is_none()
-                && range.start >= self.depth_band.start
-                && range.end <= self.depth_band.end
-            {
-                let mut t = t;
-                t.pack_depth(depth);
-                self.end_copy();
-            } else {
-                self.sync(efb, depth, 0..0, 0..0, Some(t));
-            }
-            return !self.failed;
-        }
-        // Transfer caches observe one unchanged generation of the EFB.
-        let key = CopyKey {
-            rect: t.rect,
-            step: t.step,
-            format: t.format,
-            pixel: t.pixel_format,
-            stride: t.stride,
-            len: t.dst.len(),
-        };
-        if self.prims.is_empty() && self.clear.is_none() && self.depth_key == Some(key) {
-            self.predict_depth = true;
-            if self.depth_bytes.len() == key.len {
-                t.dst.copy_from_slice(&self.depth_bytes);
-                self.end_copy();
-                return true;
-            }
-        }
-        if key.len <= 64 {
-            if self.prims.is_empty()
-                && self.clear.is_none()
-                && let Some((old, bytes)) = &self.small_copy
-                && *old == key
-            {
-                t.dst.copy_from_slice(&bytes[..key.len]);
-                self.end_copy();
-                return true;
-            }
-            let mut bytes = [0; 64];
-            self.sync(
-                efb,
-                depth,
-                0..0,
-                0..0,
-                Some(Transfer {
-                    dst: &mut bytes[..key.len],
-                    ..t
-                }),
-            );
-            if !self.failed {
-                t.dst.copy_from_slice(&bytes[..key.len]);
-                self.small_copy = Some((key, bytes));
-            }
-        } else if key.format == 6 {
-            // Different destinations can request an identical RGBA plane.
-            // Retain packed bytes, never a reference to mutable guest RAM.
-            if self.prims.is_empty() && self.clear.is_none() && self.rgba_key == Some(key) {
-                t.dst.copy_from_slice(&self.rgba_bytes);
-                self.end_copy();
-                return true;
-            }
-            self.sync(
-                efb,
-                depth,
-                0..0,
-                0..0,
-                Some(Transfer {
-                    dst: &mut *t.dst,
-                    ..t
-                }),
-            );
-            if !self.failed {
-                self.rgba_bytes.clear();
-                self.rgba_bytes.extend_from_slice(t.dst);
-                self.rgba_key = Some(key);
-            }
-        } else {
-            self.sync(efb, depth, 0..0, 0..0, Some(t));
-        }
+        self.sync(efb, depth, 0..0, 0..0, Some((t, ram)));
         !self.failed
     }
     fn sync(
@@ -1141,37 +1207,31 @@ impl Engine {
         depth: &mut [u32],
         color: std::ops::Range<u32>,
         z: std::ops::Range<u32>,
-        transfer: Option<Transfer<'_>>,
+        transfer: Option<(Transfer, Mem<'_>)>,
     ) {
         if !self.failed
             && (transfer.is_some()
-                || self.scaled.as_ref().is_some_and(|s| s.pending != 0)
                 || !self.prims.is_empty()
                 || self.color_rows.overlaps(&color)
                 || self.depth_rows.overlaps(&z))
         {
             let begin = std::time::Instant::now();
-            let bytes = transfer
-                .as_ref()
-                .filter(|t| t.format != 16)
-                .map_or(0, |t| t.dst.len());
-            self.pressure.barrier(self.prims.len(), bytes);
-            if let Err(e) = self.dispatch(efb, depth, &color, &z, transfer) {
+            if let Err(e) = self.dispatch(efb, depth, &color, &z, transfer, true) {
                 // Earlier submissions may still own rows never read by
                 // the CPU. Don't silently continue with a stale snapshot.
                 self.failed = true;
                 self.fault = Some(format!(
                     "GPU readback failed ({e}). Reload a known good state before resuming."
                 ));
+                let mut data = self.sent.take().map_or(Vec::new(), |d| d.to_vec());
                 if !self.sampled.is_empty() {
-                    self.data.resize(SCENE + crate::RAM / 4, 0);
-                    bytemuck::cast_slice_mut(&mut self.data[SCENE..])
-                        .copy_from_slice(&self.texture_ram);
+                    data.resize(SCENE + self.texture_ram.len() / 4, 0);
+                    bytemuck::cast_slice_mut(&mut data[SCENE..]).copy_from_slice(&self.texture_ram);
                 }
                 for &p in &self.prims {
-                    let tri = &self.data[p..];
+                    let tri = &data[p..];
                     let idx = tri[23] as usize;
-                    let mat = Material::packed(&self.data[idx..], bytemuck::cast_slice(&self.data));
+                    let mat = Material::packed(&data[idx..], bytemuck::cast_slice(&data));
                     software(tri, &mat, efb, depth)
                 }
             } else {
@@ -1180,29 +1240,42 @@ impl Engine {
                 self.rendered += self.prims.len() as u64;
             }
         }
-        self.end_copy()
+        self.discard()
     }
 }
 
 // The enhanced target never backs a guest read. Snapshots track the XFB
 // address and exact YUV bytes so CPU-written video falls back to native.
 struct Scaled {
-    // A native texture copy can be followed immediately by another
-    // readback. Save only its ordered bins, keeping scene bytes immutable.
-    deferred: Vec<(Buffer, BindGroup, u32)>,
-    pending: usize,
-    hardware: Option<visibility::Visibility>,
-    k: u32,
-    fb: Buffer,
-    group: BindGroup,
-    pipeline: ComputePipeline,
+    target: Arc<enhanced::Target>,
     copies: std::collections::VecDeque<Copy>,
+    details: detail::Details,
 }
 struct Copy {
     dest: usize,
     width: usize,
+    rows: usize,
     pairs: Vec<u32>,
     image: Image,
+    /// Closed or signalled once the picture's commands are in the queue.
+    ready: Receiver<()>,
+}
+impl Copy {
+    /// Take the picture's bytes from RAM after part of it changed.
+    fn refresh(&mut self, changed: &std::ops::Range<usize>, ram: Mem<'_>) {
+        let range = self.dest..self.dest + self.rows * self.width * 2;
+        if range.start >= changed.end || changed.start >= range.end {
+            return;
+        }
+        self.pairs.clear();
+        self.pairs.extend(
+            ram[range]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&b| u32::from_be_bytes(b)),
+        );
+    }
 }
 #[derive(Clone)]
 pub(crate) struct Image {
@@ -1212,91 +1285,116 @@ pub(crate) struct Image {
 }
 impl Engine {
     pub fn set_scale(&mut self, k: u32) {
+        let k = k.clamp(1, MAX_SCALE);
         if self.scale != k {
             self.scaled = None;
+            self.denied_scale = None;
             self.scale = k;
         }
+        if k <= self.max_scale && k > 1 && self.enhanced.is_none() {
+            // Pipelines compile on their own threads and fit every scale. No
+            // guest state crosses threads and no frame waits for them.
+            let shapes = shape::Shapes::default();
+            let pipelines = enhanced::Pipelines::new(&self.device, shapes.known.clone());
+            self.shapes = Some(shapes);
+            let progress = pipelines.progress();
+            self.enhanced = Some((Arc::new(Mutex::new(pipelines)), progress));
+        }
+        if k <= self.max_scale && self.denied_scale.is_none() {
+            self.scale_note = None;
+        }
+    }
+    /// Whether an enhanced picture is drawn or about to be.
+    pub fn enlarges(&self) -> bool {
+        self.scale > 1
+    }
+    pub fn shaders_ready(&self) -> bool {
+        self.scale <= 1
+            || self.scale > self.max_scale
+            || self
+                .enhanced
+                .as_ref()
+                .is_some_and(|(_, p)| p.start().is_some())
+    }
+    /// Highest enhanced scale the attached device limits allow.
+    pub fn max_scale(&self) -> u32 {
+        self.max_scale
+    }
+    /// Why the requested scale has no enhanced target on this device.
+    pub fn scale_note(&self) -> Option<&str> {
+        self.scale_note.as_deref()
     }
     fn init_scaled(&mut self, efb: &[u32], depth: &[u32]) {
         let k = self.scale;
-        // A scale switch replaces only the target. Reuse the specialized
-        // pipeline when the host returns to a previously selected scale.
-        let pipeline = self.variants[k as usize - 2]
-            .get_or_insert_with(|| {
-                self.device
-                    .create_compute_pipeline(&ComputePipelineDescriptor {
-                        label: Some("GX scaled tiles"),
-                        layout: None,
-                        module: &self.module,
-                        entry_point: Some("main"),
-                        compilation_options: PipelineCompilationOptions {
-                            constants: &[("scale", k as f64)],
-                            ..Default::default()
-                        },
-                        cache: None,
-                    })
-            })
-            .clone();
-        let fb = self.device.create_buffer(&BufferDescriptor {
-            label: Some("Enhanced EFB"),
-            size: (PIXELS * 8) as u64 * u64::from(k * k),
-            usage: BufferUsages::STORAGE | BufferUsages::COPY_SRC | BufferUsages::COPY_DST,
+        if k > self.max_scale {
+            self.denied_scale = Some(k);
+            self.scale_note = Some(format!(
+                "Requested {k}x; this GPU supports up to {}x enhanced scaling",
+                self.max_scale
+            ));
+            return;
+        }
+        self.scale_note = None;
+        let Some((pipelines, progress)) = &self.enhanced else {
+            return;
+        };
+        match progress.start() {
+            None => return,
+            Some(true) => {}
+            Some(false) => {
+                self.denied_scale = Some(k);
+                self.scale_note = Some(format!(
+                    "Failed to prepare {k}x shaders, using native output"
+                ));
+                return;
+            }
+        }
+        // This happens once per scale change, so write to the queue directly.
+        self.submit.drain();
+        let gpu = &self.gpu;
+        if !self.resident {
+            let plane = (PIXELS * 4) as u64;
+            gpu.queue
+                .write_buffer(&gpu.fb, 0, bytemuck::cast_slice(efb));
+            gpu.queue
+                .write_buffer(&gpu.fb, plane, bytemuck::cast_slice(depth));
+            self.resident = true;
+        }
+        gpu.queue
+            .write_buffer(&gpu.bin, (HEAD as u64 - 1) * 4, bytemuck::cast_slice(&[k]));
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        // Room for the textures of a field, about two whole pictures.
+        let limits = self.device.limits();
+        let bytes = (2 * scaled_bytes(k))
+            .min(limits.max_buffer_size)
+            .min(limits.max_storage_buffer_binding_size as u64);
+        let details = self.device.create_buffer(&BufferDescriptor {
+            label: Some("Enlarged EFB copies"),
+            size: bytes & !255,
+            usage: BufferUsages::STORAGE,
             mapped_at_creation: false,
         });
-        {
-            let mut initial = vec![0u32; PIXELS * 2 * (k * k) as usize];
-            let mut rows = initial.chunks_exact_mut(640 * k as usize);
-            for src in [efb, depth] {
-                for line in src.as_chunks::<640>().0 {
-                    for _ in 0..k {
-                        for (dst, pixel) in
-                            rows.next().unwrap().chunks_exact_mut(k as usize).zip(line)
-                        {
-                            dst.fill(*pixel)
-                        }
-                    }
-                }
-            }
-            self.queue
-                .write_buffer(&fb, 0, bytemuck::cast_slice(&initial));
-        }
-        let group = self.device.create_bind_group(&BindGroupDescriptor {
-            label: None,
-            layout: &pipeline.get_bind_group_layout(0),
-            entries: &[
-                BindGroupEntry {
-                    binding: 0,
-                    resource: self.scene.as_entire_binding(),
-                },
-                BindGroupEntry {
-                    binding: 1,
-                    resource: self.bin.as_entire_binding(),
-                },
-                BindGroupEntry {
-                    binding: 2,
-                    resource: fb.as_entire_binding(),
-                },
-            ],
-        });
-        self.scaled = Some(Scaled {
-            pending: 0,
-            deferred: Vec::new(),
-            hardware: None,
+        let target = enhanced::Target::new(
+            &self.device,
+            &mut pipelines.lock().unwrap(),
             k,
-            fb,
-            group,
-            pipeline,
+            [&gpu.scene, &gpu.bin, &gpu.fb, &details],
+            &mut encoder,
+        );
+        gpu.queue.submit([encoder.finish()]);
+        self.scaled = Some(Scaled {
+            target: Arc::new(target),
             copies: Default::default(),
+            details: detail::Details::new(k, bytes),
         })
     }
     pub fn capture(
         &mut self,
-        ram: &[u8],
+        ram: Mem<'_>,
         dest: usize,
         stride: usize,
         [x, y, width, rows, step]: [usize; 5],
     ) {
-        self.pressure.scanout();
         let Some(s) = &mut self.scaled else { return };
         let old = s
             .copies
@@ -1309,50 +1407,118 @@ impl Engine {
             || stride != width * 2
             || rows > crate::video::H
         {
+            if crate::video::trace_scanout() {
+                eprintln!(
+                    "scanout: copy {dest:08x} {width}x{rows} stride {stride} not captured (failed {}, clear {})",
+                    self.failed,
+                    self.clear.is_some()
+                );
+            }
             return;
         }
-        let Some(data) = ram.get(dest..dest + rows * stride) else {
+        // EFB rows a display copy reads for `n` XFB rows (n >= 1).
+        let read = |n: usize| (((n - 1) * step) >> 8) + 1;
+        // Boot code can build one XFB from several EFB copies, each band
+        // continuing the rows of the one before (the IPL uses two). Put
+        // this band's scaled rows under the earlier band so that one image
+        // covers the whole picture. The bands must fit one EFB together:
+        // adjacent XFBs of successive frames do not, and stay separate.
+        let band = s.copies.iter().rposition(|c| {
+            let [cx, cy, cstep, _] = c.image.rect;
+            let r = dest.wrapping_sub(c.dest) / stride;
+            dest > c.dest
+                && (dest - c.dest).is_multiple_of(stride)
+                && c.width == width
+                && cx as usize == x
+                && cstep as usize == step
+                && r <= c.rows
+                && (r * step).is_multiple_of(256)
+                && cy as usize + ((r * step) >> 8) + read(rows) <= EFB_ROWS
+                && y + read(rows) <= EFB_ROWS
+        });
+        // A few rows cannot be a picture by themselves. Keeping them would
+        // push out the copy the VI is still showing.
+        if band.is_none() && rows < 16 {
             return;
+        }
+        let first = band.and_then(|i| s.copies.remove(i));
+        let start = first.as_ref().map_or(dest, |c| c.dest);
+        let total = (dest - start) / stride + rows;
+        if !ram.holds(start, total * stride) {
+            return;
+        }
+        let k = s.target.k;
+        let size = scaled_bytes(k);
+        let create = || {
+            Arc::new(self.device.create_buffer(&BufferDescriptor {
+                label: Some("Enhanced scanout"),
+                size,
+                usage: BufferUsages::STORAGE | BufferUsages::COPY_DST | BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            }))
         };
-        let (mut pairs, recycled) = old
-            .map(|c| (c.pairs, Some(c.image.buffer)))
-            .unwrap_or_default();
-        pairs.clear();
-        pairs.extend(
-            data.as_chunks::<4>()
-                .0
-                .iter()
-                .map(|&b| u32::from_be_bytes(b)),
-        );
         // A worker retains its image through queue submission. Reuse an
         // old display buffer only after no queued client can still submit it.
-        let buffer = recycled
-            .filter(|b| Arc::strong_count(b) == 1)
-            .unwrap_or_else(|| {
-                Arc::new(self.device.create_buffer(&BufferDescriptor {
-                    label: Some("Enhanced scanout"),
-                    size: s.fb.size() / 2,
-                    usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                }))
-            });
-        let mut encoder = self.device.create_command_encoder(&Default::default());
-        encoder.copy_buffer_to_buffer(&s.fb, 0, &buffer, 0, buffer.size());
-        self.queue.submit([encoder.finish()]);
+        let (mut pairs, buffer, rect, band, old) = if let Some(first) = first {
+            let shared = Arc::strong_count(&first.image.buffer) != 1;
+            let buffer = if shared {
+                create()
+            } else {
+                first.image.buffer.clone()
+            };
+            let at = first.image.rect[1] as usize + (((dest - start) / stride * step) >> 8);
+            let band = [y as u32, at as u32, read(rows) as u32];
+            let old = shared.then_some(first.image.buffer);
+            (first.pairs, buffer, first.image.rect, band, old)
+        } else {
+            let (pairs, recycled) = old
+                .map(|c| (c.pairs, Some(c.image.buffer)))
+                .unwrap_or_default();
+            let buffer = recycled
+                .filter(|b| Arc::strong_count(b) == 1)
+                .unwrap_or_else(create);
+            let rect = [x as u32, y as u32, step as u32, 0];
+            (pairs, buffer, rect, [0, 0, EFB_ROWS as u32], None)
+        };
+        let (submitted, ready) = sync_channel(1);
+        let (gpu, target, to) = (self.gpu.clone(), s.target.clone(), buffer.clone());
+        self.submit.run(move || {
+            let mut encoder = gpu.device.create_command_encoder(&Default::default());
+            if let Some(old) = old {
+                encoder.copy_buffer_to_buffer(&old, 0, &to, 0, size);
+            }
+            let [y, at, rows] = band;
+            target.snapshot(&mut encoder, &to, y, at, rows);
+            gpu.queue.submit([encoder.finish()]);
+            let _ = submitted.send(());
+        });
+        // Without bytes no scanout can match before the copy has landed.
+        pairs.clear();
         let image = Image {
             buffer,
             capture: Arc::new(()),
-            rect: [x as u32, y as u32, step as u32, 0],
+            rect,
         };
         if s.copies.len() == 3 {
             s.copies.pop_front();
         }
-        s.copies.push_back(Copy {
-            dest,
+        let mut copy = Copy {
+            dest: start,
             width,
+            rows: total,
             pairs,
             image,
-        })
+            ready,
+        };
+        let range = start..start + total * stride;
+        if !self
+            .landings
+            .iter()
+            .any(|l| l.range.start < range.end && range.start < l.range.end)
+        {
+            copy.refresh(&range, ram);
+        }
+        s.copies.push_back(copy)
     }
     pub fn scanout(&self, v: &crate::video::Scanout) -> Option<Image> {
         self.scaled
@@ -1361,42 +1527,52 @@ impl Engine {
             .iter()
             .rev()
             .find(|c| c.dest == v.address && c.width == v.width && c.pairs.starts_with(&v.pairs))
-            .map(|c| c.image.clone())
+            .map(|c| {
+                // The presenter submits on its own.
+                let _ = c.ready.recv();
+                c.image.clone()
+            })
     }
-}
-
-#[test]
-fn repeated_draws_before_native_copies_enable_early_submission() {
-    let mut p = CopyPressure::default();
-    p.barrier(4096, 64);
-    p.barrier(4096, 8192);
-    p.scanout();
-    assert!(!p.overlap);
-    p.barrier(4096, 8192);
-    p.barrier(2048, 1024);
-    p.scanout();
-    assert!(p.overlap);
-    // A split must not make its own draw appear small next time.
-    p.prefix = 2048;
-    p.barrier(100, 8192);
-    p.prefix = 2048;
-    p.barrier(100, 1024);
-    p.scanout();
-    assert!(p.overlap);
-    p.barrier(4096, 0);
-    p.scanout();
-    assert!(!p.overlap);
+    /// The recorded copies next to a scanout, for GCX_TRACE_SCANOUT.
+    pub fn scanout_trace(&self, v: &crate::video::Scanout) -> String {
+        let Some(s) = &self.scaled else {
+            return format!("no {}x target (device max {}x)", self.scale, self.max_scale);
+        };
+        let mut line = format!("vi {:08x} {}x{}", v.address, v.width, v.height);
+        for c in &s.copies {
+            let same = c
+                .pairs
+                .iter()
+                .zip(&v.pairs)
+                .take_while(|(a, b)| a == b)
+                .count();
+            line += &format!(
+                " | copy {:08x} w{} rows {} matching {}/{}",
+                c.dest,
+                c.width,
+                c.rows,
+                same,
+                v.pairs.len()
+            );
+        }
+        line
+    }
 }
 
 #[cfg(test)]
 impl Engine {
+    pub fn specialize(&self, on: bool) {
+        self.submit.drain();
+        self.enhanced.as_ref().unwrap().0.lock().unwrap().force = Some(on);
+    }
     pub fn scaled_pixel(&self, x: usize, y: usize) -> u32 {
+        self.submit.drain();
         let s = self.scaled.as_ref().unwrap();
         let mut enc = self.device.create_command_encoder(&Default::default());
-        let addr = (y * 640 * s.k as usize + x) * 4;
-        enc.copy_buffer_to_buffer(&s.fb, addr as u64, &self.staging, 0, 4);
-        let id = self.queue.submit([enc.finish()]);
-        let slice = self.staging.slice(..4);
+        s.target
+            .read(&mut enc, &self.gpu.staging, [x as u32, y as u32]);
+        let id = self.gpu.queue.submit([enc.finish()]);
+        let slice = self.gpu.staging.slice(..4);
         slice.map_async(MapMode::Read, |r| r.unwrap());
         self.device
             .poll(PollType::Wait {
@@ -1405,7 +1581,7 @@ impl Engine {
             })
             .unwrap();
         let pixel = u32::from_ne_bytes(slice.get_mapped_range().unwrap()[..].try_into().unwrap());
-        self.staging.unmap();
+        self.gpu.staging.unmap();
         pixel
     }
 }

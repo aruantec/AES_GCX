@@ -35,19 +35,19 @@ impl Drop for Worker {
     }
 }
 impl Worker {
-    pub fn start() -> Self {
+    pub fn start(wii: bool) -> Self {
         let (tx, jobs) = sync_channel::<Job>(1);
         let (send, raster) = sync_channel(1);
         let (results, rx) = sync_channel(1);
         let thread = std::thread::spawn(move || {
-            let gpu = match pollster::block_on(Output::open()) {
+            let mut gpu = match pollster::block_on(Output::open()) {
                 Ok(g) => g,
                 Err(e) => {
                     let _ = results.send(Err(e));
                     return;
                 }
             };
-            let _ = send.send(crate::raster::Engine::create(&gpu.device, &gpu.queue));
+            let _ = send.send(crate::raster::Engine::create(&gpu.device, &gpu.queue, wii));
             for job in jobs {
                 if results.send(gpu.draw(job)).is_err() {
                     break;
@@ -141,6 +141,7 @@ struct Output {
     source: Buffer,
     dest: Buffer,
     staging: Buffer,
+    capacity: u64,
     name: String,
 }
 impl Output {
@@ -154,10 +155,23 @@ impl Output {
             .await
             .map_err(|e| e.to_string())?;
         let name = adapter.get_info().name;
-        let (device, queue) = adapter
-            .request_device(&DeviceDescriptor::default())
+        // Ask for the adapter's own limits so high presentation scales fit
+        // the scanout and enhanced targets. A device that refuses them falls
+        // back to default limits and the rasterizer clamps its enhanced scale.
+        let limits = adapter.limits();
+        let (device, queue) = match adapter
+            .request_device(&DeviceDescriptor {
+                required_limits: limits,
+                ..Default::default()
+            })
             .await
-            .map_err(|e| e.to_string())?;
+        {
+            Ok(pair) => pair,
+            Err(_) => adapter
+                .request_device(&DeviceDescriptor::default())
+                .await
+                .map_err(|e| e.to_string())?,
+        };
         let module = device.create_shader_module(include_wgsl!("scanout.wgsl"));
         let pipeline = device.create_compute_pipeline(&ComputePipelineDescriptor {
             label: Some("XFB scanout"),
@@ -177,9 +191,37 @@ impl Output {
         };
         let params = buffer(32, BufferUsages::UNIFORM | BufferUsages::COPY_DST);
         let source = buffer(W * H * 4, BufferUsages::STORAGE | BufferUsages::COPY_DST);
-        let dest = buffer(W * H * 64, BufferUsages::STORAGE | BufferUsages::COPY_SRC);
-        let staging = buffer(W * H * 64, BufferUsages::COPY_DST | BufferUsages::MAP_READ);
-        let group = device.create_bind_group(&BindGroupDescriptor {
+        let capacity = (W * H * 64) as u64;
+        let dest = buffer(
+            capacity as usize,
+            BufferUsages::STORAGE | BufferUsages::COPY_SRC,
+        );
+        let staging = buffer(
+            capacity as usize,
+            BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+        );
+        let group = Self::group(&device, &pipeline, &params, &source, &dest);
+        Ok(Self {
+            device,
+            queue,
+            pipeline,
+            group,
+            params,
+            source,
+            dest,
+            staging,
+            capacity,
+            name,
+        })
+    }
+    fn group(
+        device: &Device,
+        pipeline: &ComputePipeline,
+        params: &Buffer,
+        source: &Buffer,
+        dest: &Buffer,
+    ) -> BindGroup {
+        device.create_bind_group(&BindGroupDescriptor {
             label: None,
             layout: &pipeline.get_bind_group_layout(0),
             entries: &[
@@ -200,22 +242,57 @@ impl Output {
                     resource: source.as_entire_binding(),
                 },
             ],
-        });
-        Ok(Self {
-            device,
-            queue,
-            pipeline,
-            group,
-            params,
-            source,
-            dest,
-            staging,
-            name,
         })
     }
-    fn draw(&self, job: Job) -> Result<Frame, String> {
+    // Grow the scanout target on demand and report a clear error when the
+    // adapter cannot hold a frame of this size.
+    fn ensure(&mut self, bytes: u64) -> Result<(), String> {
+        if bytes <= self.capacity {
+            return Ok(());
+        }
+        let limits = self.device.limits();
+        let binding = u64::from(limits.max_storage_buffer_binding_size);
+        if bytes > binding || bytes > limits.max_buffer_size {
+            return Err(format!(
+                "Scanout frame of {bytes} bytes exceeds the adapter limits \
+                 (storage binding {binding} bytes, buffer {} bytes)",
+                limits.max_buffer_size
+            ));
+        }
+        let buffer = |usage| {
+            self.device.create_buffer(&BufferDescriptor {
+                label: None,
+                size: bytes,
+                usage,
+                mapped_at_creation: false,
+            })
+        };
+        let dest = buffer(BufferUsages::STORAGE | BufferUsages::COPY_SRC);
+        let staging = buffer(BufferUsages::COPY_DST | BufferUsages::MAP_READ);
+        self.group = Self::group(
+            &self.device,
+            &self.pipeline,
+            &self.params,
+            &self.source,
+            &dest,
+        );
+        self.dest = dest;
+        self.staging = staging;
+        self.capacity = bytes;
+        Ok(())
+    }
+    fn draw(&mut self, job: Job) -> Result<Frame, String> {
         let [w, h, k, _] = job.params;
-        let size = (w * h * k * k * 4) as u64;
+        let size = u64::from(w) * u64::from(h) * u64::from(k) * u64::from(k) * 4;
+        self.ensure(size)?;
+        if let Some(image) = &job.enhanced
+            && image.buffer.size() > u64::from(self.device.limits().max_storage_buffer_binding_size)
+        {
+            return Err(format!(
+                "Enhanced scanout image of {} bytes exceeds the adapter storage binding limit",
+                image.buffer.size()
+            ));
+        }
         let mut params = [0u32; 8];
         params[..4].copy_from_slice(&job.params);
         let enhanced = job.enhanced.as_ref().map(|image| {
@@ -290,7 +367,7 @@ pub(crate) static ADAPTER_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(())
 #[ignore = "requires a GPU"]
 fn gpu_matches_software() {
     let _guard = ADAPTER_TEST.lock().unwrap();
-    let gpu = pollster::block_on(Output::open()).unwrap();
+    let mut gpu = pollster::block_on(Output::open()).unwrap();
     let pairs: Vec<_> = (0..W * H / 2)
         .map(|i| (i as u32).wrapping_mul(0x91ce35eb))
         .collect();
@@ -299,7 +376,7 @@ fn gpu_matches_software() {
         .copied()
         .flat_map(crate::video::convert)
         .collect();
-    for k in 1..=4 {
+    for k in 1..=crate::video::MAX_SCALE {
         let f = gpu
             .draw(Job {
                 epoch: 0,
@@ -308,10 +385,13 @@ fn gpu_matches_software() {
                 params: [W as u32, H as u32, k as u32, 1],
             })
             .unwrap();
-        println!("{} {}x{}", f.adapter, f.width, f.height);
-        assert_eq!(f.pixels.len(), W * H * k * k);
+        println!("{} {}x{} ({}x)", f.adapter, f.width, f.height, k);
+        assert_eq!(f.pixels.len(), W * H * k as usize * k as usize);
         for (i, p) in reference.iter().enumerate() {
-            assert_eq!(f.pixels[i / W * W * k * k + i % W * k], *p)
+            assert_eq!(
+                f.pixels[i / W * W * k as usize * k as usize + i % W * k as usize],
+                *p
+            )
         }
     }
 }
@@ -320,19 +400,19 @@ fn gpu_matches_software() {
 #[ignore = "requires a GPU"]
 fn all_filters_match_software() {
     let _guard = ADAPTER_TEST.lock().unwrap();
-    let gpu = pollster::block_on(Output::open()).unwrap();
+    let mut gpu = pollster::block_on(Output::open()).unwrap();
     let (w, h) = (34, 23);
     let pairs: Vec<_> = (0..w * h)
         .map(|p| (p as u32).wrapping_mul(0x61cd03e7))
         .collect();
     let (new, old) = pairs.split_at(w * h / 2);
     for mode in 0..5 {
-        for k in 1..=4 {
+        for k in 1..=crate::video::MAX_SCALE {
             let flags = (mode << 5)
                 | 512
                 | ((k & 1) << 8)
                 | ((mode + k) & 1)
-                | ((k - 1) << 2)
+                | ((k - 1).min(3) << 2)
                 | if k == 2 { 16 } else { 2 };
             let rgb = crate::present::filter(new, old, w, h, flags);
             let scaled = crate::present::resize(&rgb, w, h, k as usize, flags & 1 != 0);
@@ -391,6 +471,14 @@ impl Direct {
             last: None,
             config: [0; 4],
         }
+    }
+    /// Largest presentation scale whose output texture fits this device.
+    pub fn max_scale(&self, width: u32, height: u32) -> u32 {
+        let limit = self.device.limits().max_texture_dimension_2d;
+        (1..=crate::video::MAX_SCALE)
+            .rev()
+            .find(|&k| width * k <= limit && height * k <= limit)
+            .unwrap_or(1)
     }
     pub fn draw(
         &mut self,
@@ -548,7 +636,15 @@ fn direct_texture_matches_filtered_preview_after_resize() {
     let gpu = pollster::block_on(Output::open()).unwrap();
     let mut machine = crate::GameCube::new();
     machine.set_gpu_device(&gpu.device, &gpu.queue);
-    for (width, height, scale) in [(34, 23, 4), (64, 32, 1), (82, 41, 3)] {
+    for (width, height, scale) in [
+        (34, 23, 4),
+        (64, 32, 1),
+        (82, 41, 3),
+        (48, 27, 5),
+        (34, 23, 6),
+        (40, 21, 7),
+        (34, 23, 8),
+    ] {
         let video = &mut machine.state.video;
         video.width = width;
         video.height = height;

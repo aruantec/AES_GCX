@@ -1,11 +1,44 @@
 //! Mailbox-level mixer for the observed 0x81/0x82 task family.
 //! Offsets are 16-bit words in the guest's voice parameter table.
+//!
+//! A Wii has no auxiliary RAM. There the same task family first sends 0x8e
+//! with one main memory address, and every voice address counts from it.
+use crate::mem::MEM2_BASE;
 use serde::{Deserialize, Serialize};
 const BLOCK: usize = 80;
 const STRIDE: usize = 384;
-type Aram = std::sync::Arc<Vec<u8>>;
+pub(crate) type Aram = std::sync::Arc<Vec<u8>>;
 #[path = "dsp.rs"]
 mod dsp;
+/// The voice table and, once a Wii task named it, the main memory address
+/// its sample addresses count from. Both share one saved word, whose upper
+/// half is zero in every state written without a sample address.
+#[derive(Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(from = "u64", into = "u64")]
+struct Place {
+    table: usize,
+    samples: u32,
+}
+impl From<u64> for Place {
+    fn from(n: u64) -> Self {
+        Self {
+            table: n as u32 as usize,
+            samples: (n >> 32) as u32,
+        }
+    }
+}
+impl From<Place> for u64 {
+    fn from(p: Place) -> u64 {
+        u64::from(p.samples) << 32 | p.table as u64
+    }
+}
+/// Where voices read their samples. ARAM only changes through its DMA, so a
+/// worker may read it ahead of time. The CPU writes MEM2 at any moment.
+#[derive(Clone, Copy)]
+pub(crate) struct Banks<'a> {
+    pub aram: &'a Aram,
+    pub mem2: &'a [u8],
+}
 #[derive(Default, Serialize, Deserialize)]
 pub(crate) struct Mixer {
     #[serde(skip)]
@@ -13,7 +46,7 @@ pub(crate) struct Mixer {
     #[serde(skip)]
     inline: bool,
     command: Vec<u32>,
-    table: usize,
+    place: Place,
     voices: Vec<Voice>,
     coeff: [i16; 32],
     out: [usize; 2],
@@ -249,7 +282,8 @@ impl Mixer {
     pub fn valid(&self) -> bool {
         self.voices.len() <= 64
             && self.command.len() <= 64
-            && self.table <= 0x3ffffff
+            && self.place.table <= 0x3ffffff
+            && self.place.samples <= 0x3fffffff
             && self.out.iter().all(|&p| p <= 0x3ffffff)
             && self.index <= self.blocks
             && self.voices.iter().all(|v| {
@@ -272,7 +306,7 @@ impl Mixer {
                 self.voices.clear();
                 self.voices
                     .resize_with((a[0] & 255).min(64) as usize, Voice::default);
-                self.table = (a[1] & 0x3ffffff) as usize;
+                self.place.table = (a[1] & 0x3ffffff) as usize;
                 self.coeff = [0; 32];
                 if a.len() >= 4 {
                     let p = (a[3] & 0x3ffffff) as usize;
@@ -291,6 +325,7 @@ impl Mixer {
                 self.out = [a[1], a[2]].map(|p| (p & 0x3ffffff) as usize);
                 self.gain = a[0] as u16;
             }
+            0x8e if a.len() >= 2 => self.place.samples = a[1] & 0x3fffffff,
             _ => {}
         }
         self.command.clear()
@@ -311,7 +346,7 @@ impl Mixer {
     pub fn pending_poll(&self) -> bool {
         self.command.len() == 3 && self.rendering()
     }
-    pub fn poll(&mut self, cycles: u64, ram: &mut [u8], aram: &Aram) -> Option<u32> {
+    pub fn poll(&mut self, cycles: u64, ram: &mut [u8], banks: Banks) -> Option<u32> {
         // A zero second word could introduce the next indexed mask.
         // Allow a short guest-cycle window for its strobe.
         if self.command.len() != 3
@@ -320,9 +355,9 @@ impl Mixer {
         {
             return None;
         }
-        self.packed(0, ram, aram)
+        self.packed(0, ram, banks)
     }
-    fn packed(&mut self, low: u32, ram: &mut [u8], aram: &Aram) -> Option<u32> {
+    fn packed(&mut self, low: u32, ram: &mut [u8], banks: Banks) -> Option<u32> {
         let high = self.command[1];
         self.mask = [
             (high >> 16) as u16,
@@ -332,9 +367,9 @@ impl Mixer {
         ];
         self.command.clear();
         self.prefix = false;
-        self.finish_block(ram, aram)
+        self.finish_block(ram, banks)
     }
-    pub fn sync(&mut self, mail: u32, cycles: u64, ram: &mut [u8], aram: &Aram) -> Option<u32> {
+    pub fn sync(&mut self, mail: u32, cycles: u64, ram: &mut [u8], banks: Banks) -> Option<u32> {
         if !self.rendering() {
             return None;
         }
@@ -344,7 +379,7 @@ impl Mixer {
                 self.prefix = true;
                 return None;
             }
-            return self.packed(mail, ram, aram);
+            return self.packed(mail, ram, banks);
         }
         if !self.prefix && mail == 0 {
             self.prefix = true;
@@ -364,7 +399,7 @@ impl Mixer {
         if group != 3 {
             return None;
         }
-        self.finish_block(ram, aram)
+        self.finish_block(ram, banks)
     }
     pub fn cancel_prediction(&mut self) {
         if let Some(worker) = &mut self.worker {
@@ -394,14 +429,14 @@ impl Mixer {
             crate::ax::render(self, ram, aram, pointer, words)
         }
     }
-    fn finish_block(&mut self, ram: &mut [u8], aram: &Aram) -> Option<u32> {
+    fn finish_block(&mut self, ram: &mut [u8], banks: Banks) -> Option<u32> {
         // A predicted ARAM batch cannot observe guest writes to a MEM1
         // stream. Read those blocks at the strobe, never on a stale snapshot.
         let live_pcm = self.mask.iter().enumerate().any(|(group, &mask)| {
             let mut bits = mask;
             while bits != 0 {
                 let i = group * 16 + bits.leading_zeros() as usize;
-                let p = self.table + i * STRIDE;
+                let p = self.place.table + i * STRIDE;
                 if i < self.voices.len()
                     && ram
                         .get(p..p + STRIDE)
@@ -413,8 +448,14 @@ impl Mixer {
             }
             false
         });
-        let sum = if !live_pcm && let Some(mut w) = self.worker() {
-            let sum = w.mix(self, ram, aram);
+        // Samples in main memory change under a prediction the same way.
+        let main = (self.place.samples != 0 && !banks.mem2.is_empty())
+            .then_some(self.place.samples as usize);
+        let sum = if !live_pcm
+            && main.is_none()
+            && let Some(mut w) = self.worker()
+        {
+            let sum = w.mix(self, ram, banks.aram);
             self.worker = Some(w);
             sum
         } else {
@@ -425,18 +466,28 @@ impl Mixer {
                     v.started = false;
                     continue;
                 }
-                let p = self.table + i * STRIDE;
-                let Some(s) = ram.get_mut(p..p + STRIDE) else {
+                let p = self.place.table + i * STRIDE;
+                let Some(s) = ram.get(p..p + STRIDE) else {
                     continue;
                 };
-                let played = if sample(s, 0x80) == 0x21 {
-                    let mut params: [u8; STRIDE] = s[..].try_into().unwrap();
-                    let played = v.mix(&mut params, ram, &self.coeff, &mut sum);
-                    ram[p..p + STRIDE].copy_from_slice(&params);
-                    played
+                let mut params: [u8; STRIDE] = s.try_into().unwrap();
+                let stream = sample(s, 0x80) == 0x21;
+                // Streams name main memory directly, on either console.
+                let mem = if stream && long(s, 0x8c) & 0x30000000 == 0 {
+                    &*ram
+                } else if stream {
+                    banks.mem2
                 } else {
-                    v.mix(s, aram, &self.coeff, &mut sum)
+                    match main {
+                        Some(at) if at >= MEM2_BASE => {
+                            banks.mem2.get(at - MEM2_BASE..).unwrap_or_default()
+                        }
+                        Some(at) => ram.get(at..).unwrap_or_default(),
+                        None => banks.aram,
+                    }
                 };
+                let played = v.mix(&mut params, mem, &self.coeff, &mut sum);
+                ram[p..p + STRIDE].copy_from_slice(&params);
                 self.active += u64::from(played);
             }
             sum
@@ -461,12 +512,78 @@ impl Mixer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn gamecube(aram: &Aram) -> Banks<'_> {
+        Banks { aram, mem2: &[] }
+    }
+    // A Wii task names its sample memory once and the CPU keeps writing it.
+    // A GameCube, and a Wii task that never named it, still read ARAM.
+    #[test]
+    fn wii_voices_read_main_memory_from_the_address_the_task_was_given() {
+        let play = |command: Option<u32>, mem2: &mut Vec<u8>, aram: u8| {
+            let mut m = Mixer::default();
+            let mut ram = vec![0; 0x3000];
+            for (i, word) in command.iter().enumerate() {
+                m.packet(0x8e000000, false, &ram);
+                m.packet(*word, i == 0, &ram);
+            }
+            for (i, word) in [0x81000001, 0x80000100].into_iter().enumerate() {
+                m.packet(word, i == 1, &ram);
+            }
+            for (i, word) in [0x82037fff, 0x80001400, 0x80002000].into_iter().enumerate() {
+                m.packet(word, i == 2, &ram);
+            }
+            for (k, v) in [
+                (0, 1),
+                (2, 4096),
+                (4, 1),
+                (8, 0xd00),
+                (9, 0x4000),
+                (0x80, 8),
+                (0x8b, 640),
+                (0x8d, 0x40),
+            ] {
+                put(&mut ram[0x100..], k, v)
+            }
+            let aram = Aram::new(vec![aram; 1024]);
+            let mut level = [0; 3];
+            for (block, out) in level.iter_mut().enumerate() {
+                if block == 2 {
+                    mem2.fill(0xe0);
+                }
+                m.mask[0] = 0x8000;
+                let banks = Banks { aram: &aram, mem2 };
+                m.finish_block(&mut ram, banks);
+                *out = sample(&ram[0x1400 + 160 * block..], 79) as i16 / 256;
+            }
+            // The base survives a state, and the reader sees one plain word.
+            let saved = bincode::serialize(&m.place).unwrap();
+            assert_eq!(saved.len(), 8);
+            assert!(bincode::deserialize::<Place>(&saved).unwrap() == m.place);
+            assert!(m.valid());
+            level
+        };
+        let samples = |level| {
+            let mut mem2 = vec![0; 0x1000];
+            mem2[0x840..0xac0].fill(level);
+            mem2
+        };
+        assert_eq!(play(Some(0x90000800), &mut samples(64), 0), [31, 31, -16]);
+        assert_eq!(play(None, &mut samples(64), 32), [15, 15, 15]);
+        assert_eq!(play(Some(0x90000800), &mut vec![], 32), [15, 15, 15]);
+        assert_eq!(play(Some(0x9ffffff0), &mut samples(64), 32), [0; 3]);
+        let old = bincode::serialize(&0x8bc120usize).unwrap();
+        let place: Place = bincode::deserialize(&old).unwrap();
+        assert_eq!((place.table, place.samples), (0x8bc120, 0));
+    }
     #[test]
     #[cfg(feature = "dsp-worker")]
     fn speculative_blocks_match_inline_after_parameter_mask_and_dma_changes() {
         let new = |inline| Mixer {
             inline,
-            table: 0x100,
+            place: Place {
+                table: 0x100,
+                samples: 0,
+            },
             voices: vec![Voice::default()],
             out: [0x1400, 0x2000],
             gain: 32767,
@@ -505,8 +622,8 @@ mod tests {
             a.mask[0] = if i == 4 { 0 } else { 0x8000 };
             b.mask = a.mask;
             assert_eq!(
-                a.finish_block(&mut ram, &aram),
-                b.finish_block(&mut reference, &aram)
+                a.finish_block(&mut ram, gamecube(&aram)),
+                b.finish_block(&mut reference, gamecube(&aram))
             );
             assert_eq!(ram, reference);
             assert_eq!(
@@ -546,7 +663,7 @@ mod tests {
                 put(&mut ram[1536..], i, level as u16);
             }
             m.mask[0] = 0x8000;
-            m.finish_block(&mut ram, &aram);
+            m.finish_block(&mut ram, gamecube(&aram));
             assert_eq!(
                 long(&ram, 0x3a),
                 162u32.saturating_sub((block as u32 + 1) * 80)

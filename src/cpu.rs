@@ -21,8 +21,32 @@ pub struct Cpu {
     pub(crate) spr: Vec<u32>,
     sr: [u32; 16],
     reserved: Option<u32>,
-    tb_base: u64,
+    pub(crate) tb_base: u64,
     pub(crate) dec_at: u64,
+    /// Bus cycles when the dispatcher entered native code; native time
+    /// base reads add the instructions retired since then.
+    #[serde(skip)]
+    pub(crate) native_entry: u64,
+    /// MEM2 for native transfers: host address of MEM2 minus that of MEM1,
+    /// and the MEM2 size (0 on a GameCube, so the MEM2 path never hits).
+    #[serde(skip)]
+    pub(crate) mem2_delta: i64,
+    #[serde(skip)]
+    pub(crate) mem2_size: u32,
+    /// Host offset of the 16 KiB locked cache for this native run.
+    #[serde(skip)]
+    pub(crate) locked_delta: i64,
+    /// Native gather-pipe stores: the bus and the cycle limit of the current
+    /// native run, and the stores executed there for the profile.
+    #[serde(skip)]
+    pub(crate) bus_ptr: usize,
+    #[serde(skip)]
+    pub(crate) native_until: u64,
+    #[serde(skip)]
+    pub(crate) gather_stores: u64,
+    /// Physical start of the native block that called gather_run.
+    #[serde(skip)]
+    pub(crate) gather_block: u32,
 }
 pub(crate) fn mask(w: u32) -> u32 {
     let l = w >> 6 & 31;
@@ -50,6 +74,14 @@ impl Cpu {
             sr: [0; 16],
             reserved: None,
             tb_base: 0,
+            native_entry: 0,
+            mem2_delta: 0,
+            mem2_size: 0,
+            locked_delta: 0,
+            bus_ptr: 0,
+            native_until: 0,
+            gather_stores: 0,
+            gather_block: 0,
             dec_at: 1 << 32,
         }
     }

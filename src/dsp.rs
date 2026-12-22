@@ -32,7 +32,7 @@ impl Batch {
     }
     fn capture(&mut self, mixer: &Mixer, ram: &[u8]) {
         self.voices.clone_from(&mixer.voices);
-        self.table = mixer.table;
+        self.table = mixer.place.table;
         self.mask = mixer.mask;
         self.coeff = mixer.coeff;
         self.params.clear();
@@ -41,7 +41,7 @@ impl Batch {
                 v.started = false;
                 continue;
             }
-            let p = mixer.table + i * STRIDE;
+            let p = mixer.place.table + i * STRIDE;
             if let Some(s) = ram.get(p..p + STRIDE) {
                 let bytes = s.try_into().unwrap();
                 self.params.push(Parameter {
@@ -53,12 +53,12 @@ impl Batch {
         }
     }
     fn valid(&self, mixer: &Mixer, ram: &[u8]) -> bool {
-        self.table == mixer.table
+        self.table == mixer.place.table
             && self.coeff == mixer.coeff
             && self.voices.len() == mixer.voices.len()
             && self.mask == mixer.mask
             && self.params.iter().all(|v| {
-                let p = mixer.table + v.index * STRIDE;
+                let p = mixer.place.table + v.index * STRIDE;
                 ram.get(p..p + STRIDE) == Some(&v.before[..])
             })
     }
@@ -78,15 +78,14 @@ fn predicted_voice_block_requires_the_same_table_and_coefficients() {
     let mut mixer = Mixer {
         voices: vec![Voice::default()],
         mask: [0x8000, 0, 0, 0],
-        table: 0,
         ..Default::default()
     };
     let mut b = Batch::new();
     b.capture(&mixer, &ram);
     assert!(b.valid(&mixer, &ram));
-    mixer.table = STRIDE;
+    mixer.place.table = STRIDE;
     assert!(!b.valid(&mixer, &ram));
-    mixer.table = 0;
+    mixer.place.table = 0;
     mixer.coeff[3] = 123;
     assert!(!b.valid(&mixer, &ram));
 }
@@ -180,7 +179,7 @@ impl Worker {
             b.execute(aram);
         }
         for v in &b.params {
-            let p = mixer.table + v.index * STRIDE;
+            let p = mixer.place.table + v.index * STRIDE;
             ram[p..p + STRIDE].copy_from_slice(&v.after);
         }
         mixer.active += b.active;

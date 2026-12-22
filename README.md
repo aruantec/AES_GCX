@@ -9,8 +9,32 @@ open goals. The library has no frontend dependency.
 ## Quick start
 
 Use a raw GameCube ISO or GCM, or a homebrew DOL. The built-in boot path loads
-the DOL, BI2 and filesystem table directly. It needs no firmware. NKit and
-compressed formats are unsupported. The disc stays open read-only.
+the DOL, BI2 and filesystem table directly. It needs no firmware. Compact
+GameCube NKit v01 images require a directly readable relocated filesystem.
+The disc stays open read-only.
+
+Experimental Wii mode accepts a homebrew `.wii.dol`, an explicitly selected
+DOL via `GameCube::load_wii_dol(path)` or a contiguous plain homebrew disc.
+`WiiDisc::open` reads ISO, WBFS with matching continuation parts and Wii
+CISO. Encrypted discs need the owner's common key from `GCX_WII_KEY` or the
+host. The core contains no key. Full IOS and the System Menu are absent.
+The GameCube pad and GX APIs remain available.
+
+The first pad also drives a Wii Remote held upright towards the screen.
+`set_wii_aim(Some([x, y]))` points at a place in the picture from 0 to 1.
+`set_wii_pointer` places it on the remote's camera instead. A Nunchuk is off
+by default. `set_wii_nunchuk(true)` connects one for games that need it. The
+main stick, C and L are then the Nunchuk's stick, C and Z, the C stick moves
+the pointer and Z shakes the remote. Keep it off for all other games, whose
+controls stay the same.
+
+The Wii core maps 64 MiB MEM2, runs MEM2 code through the interpreter and
+uses a 729 MHz CPU clock. Synchronous IPC supports basic individual file
+operations, plain partition reads and limited SD block I/O. The private
+save store supports up to 1024 files and 16 MiB in total. It has no
+directory or permission model. Use `wii_saves()` and `load_wii_saves()`
+to export and restore this archive. The separate `mount_sd`, `sd_card`
+and `eject_sd` APIs support raw images up to 64 MiB.
 
 ```powershell
 cargo test --release --workspace
@@ -33,9 +57,23 @@ inspect a capture. Environment switches apply to the probe only.
 | GCX_DIRECT | With GCX_GPU, exercise shared-device texture output instead of the readback worker |
 | GCX_FALLBACKS | Print the 20 most common interpreter entries after warmup. Integer extended opcodes use bin 64 + XO. Fast device stores have a separate count |
 | GCX_CARD_IN | Mount a private copy of a raw card in Slot A after loading a state |
+| GCX_SAVE_DIR | Persist GameCube cards or Wii saves after a successful run. Use one writer per directory and omit individual save inputs and GCX_STATE |
+| GCX_FORMATTED_CARD / GCX_FORMATTED_CARD_B | Insert a freshly formatted 512 KiB ANSI card in the chosen slot |
+| GCX_CARD_B_IN / GCX_CARD_B_OUT | Import a private copy of Slot B or export it to a new file |
+| GCX_IPL | Boot a temporary copy of an owner-supplied 2 MiB IPL first, run its DSP program and logo animation, and continue with the loaded disc when the IPL calls the apploader's close function. Retail dumps are descrambled in memory only |
+| GCX_TRACE_MAIL | Print DSP mailbox traffic and control register writes to stderr |
+| GCX_TRACE_IO | Print up to 3000 device register accesses from this cycle count to stderr. GCX_TRACE_IO_RANGE=lo-hi (hex register offsets, for example 201c-2028) limits them to a range |
+| GCX_TRACE_IPC | Print every Wii IOS request (opened paths, other requests with their argument words), its result, later replies and Bluetooth HCI commands to stderr |
+| GCX_TRACE_GX | Print the first 200 GX commands or vertices the core cannot use (reason, opcode or vertex descriptor, stream position) to stderr; the first two also print the vertex descriptor and attribute formats, the last 1 KiB of the command stream and the last 80 decoder events (register writes, commands, draws with their vertex size, display list calls) |
+| GCX_TRACE_SCANOUT | Every 120 scaled fields, print how many showed the enhanced picture and how many fell back to the native one, with the recorded display copies next to the VI frame |
+| GCX_TRACE_DSP | Report once per kind when a boot ROM's DSP program reaches IROM, COEF, unmapped memory, wrap registers or unknown opcodes |
+| GCX_WII_DOL | Treat a DOL as Wii homebrew regardless of filename |
+| GCX_WII_INFO | Inspect Wii container, ID, size, title and encryption flag, then exit |
+| GCX_WII_SAVES_IN / GCX_WII_SAVES_OUT | Load a Wii save archive or export a new one |
+| GCX_SD_IN / GCX_SD_OUT | Mount a private copy of a raw SD image or export to a new file |
 | GCX_BLANK_CARD | Insert a temporary erased 512 KiB card when GCX_CARD_IN is absent |
 | GCX_CARD_OUT | Export Slot A to a new path on successful completion. Existing files are never overwritten |
-| GCX_SCALE | GPU scale from 1 to 4, default 1 |
+| GCX_SCALE | GPU scale from 1 to 8, default 1. If the adapter cannot hold the enhanced buffers for the requested scale, the native frame is presented at the requested size |
 | GCX_FILTERS | Comma-separated options. Use nearest or smooth, aa, sharpen, deblur, and one of bob, weave, blend, adaptive |
 | GCX_PREVIEW | Write the current presented image, including filters, to a new PNG file |
 | GCX_PRESS_A | Press A on port one for six fields starting at this zero-based field |
@@ -107,12 +145,14 @@ a worker. poll_picture() collects finished frames while paused. During emulation
 collection happens at submission. The last completed frame can lag the guest.
 Until one is available, or on adapter failure, framebuffer() uses native software
 conversion. gpu_note() reports the adapter or an error. Changing set_scale()
-at runtime selects 1× to 4×. The software renderer stays at 1×. At higher
-scales a second GPU target rasterizes the same primitives at subpixel sample
-positions. Texture copies and guest memory always use the native EFB. Up to
+at runtime selects 1× to 8×. The software renderer stays at 1×. At higher
+scales a second GPU target draws the same primitives with the hardware
+rasterizer. Guest memory always gets the native EFB. A copy into a texture
+also keeps a version from the enhanced picture on the GPU, which later draws
+sample as long as the guest leaves the bytes alone. Up to
 three tightly packed display copies are tracked by address, size and YUV
 contents. Unmatched, modified or padded scanouts use native upscaling.
-Effects sourced from texture copies may retain native detail.
+Depth copies and textures without room for a second version keep native detail.
 
 Hosts using wgpu 30 may pass their own matching device and queue to
 `set_gpu_device(&device, &queue)`. After `run_frame()`, sample
@@ -125,12 +165,21 @@ separate DX12 producer device hands completed RGBA textures to the UI
 through a three-slot pool on the same adapter. The UI holds each slot
 until its copy completes. Set AES_GCN_CPU_DISPLAY=1 for the readback path.
 
-Slot A is empty by default. `mount_card(&bytes)` takes a private copy of a
+Both slots start empty. Use `formatted_card(bytes, japanese)` to initialize
+an empty directory and allocation maps. Use `mount_card_in`, `card_in` and
+`eject_card_in` with `Slot::A` or `Slot::B`. The original Slot A API is unchanged.
+`mount_card(&bytes)` takes a private copy of a
 raw 4 to 128 Mbit card with a power-of-two capacity. Read `memory_card()`
 or take ownership with `eject_card()`. The host controls persistence.
 A version 5 state restores the entire in-memory card and in-flight EXI command.
 Loading it rewinds card changes too. Eject before loading a cardless state.
 Use disposable images for testing. A blank image requires in-game formatting.
+
+The probe creates missing `slot-a.raw` and `slot-b.raw` in `GCX_SAVE_DIR`
+as formatted 512 KiB cards. Choose a separate folder for Japanese media.
+Wii mode uses `wii.gcx` and mounts `sd.raw` if present. Changed files are
+written to temporary siblings and renamed individually after a successful
+run. Interrupting a run may lose changes since launch.
 
 PresentOpts controls smooth or nearest native upscaling, anti-aliasing,
 sharpness from 0 to 3, field-blur removal and deinterlacing. Modes are Off,
@@ -180,11 +229,16 @@ can repeat the previous image. Check the XFB copy count for redraws.
   original bitmap Latin font through the EXI character-data window.
   Some accented characters use their base glyphs.
   Interlaced VI interrupts follow the frame line count and horizontal half.
-  Slot A supports immediate and DMA block access with synchronous completion.
-  Slot B, full SRAM persistence, disc audio streaming and IPL boot are absent.
+  Both slots support immediate and DMA block access with synchronous completion.
+  Full SRAM persistence, disc audio streaming and retail IPL boot remain incomplete.
+- Both rasterizers support all 16 GX RGB logic operations. Destination-dependent
+  draws stay in submission order. A constant source can reduce to two bit
+  masks after the alpha test and write masks.
 - mixer.rs models the observed 0x81 and 0x82 task messages at a high level.
   It decodes AFC and PCM voices from ARAM, tracks pitch, loop history and
-  volume ramps, and writes planar stereo blocks into main memory. Routing,
+  volume ramps, and writes planar stereo blocks into main memory. On the
+  Wii, command 0x8e gives a main memory address and voices read their
+  samples from there, mixed inline instead of ahead of time. Routing,
   spatial gain, filter behavior and timing are approximate. There is no
   general DSP instruction execution, reverb or complete AX support. Both
   indexed mask groups and packed voice masks are handled provisionally.
@@ -209,8 +263,7 @@ can repeat the previous image. Check the XFB copy count for redraws.
   stages. Both rasterizers support two raster colors, TEV comparisons,
   independent texel scaling and the first four ST generators. Nearest mip
   selection uses native-resolution triangle gradients and tiled level sizes.
-  The approximation ignores perspective variation within a triangle, bias
-  and fractional LOD. Fog supports perspective and orthographic depth,
+  Projective texture coordinates divide at each sample. Fog supports perspective and orthographic depth,
   linear and exponential curves. Range adjustment is absent. Texture
   filtering, indirect stages, shadowing,
   lighting and FIFO timing need more work.
@@ -225,12 +278,21 @@ can repeat the previous image. Check the XFB copy count for redraws.
   byte order. Other copies synchronize only requested dirty bands. Large
   textures stay in a per-machine GPU cache validated by byte comparison.
   Overlapping versions in the same submission use separate storage.
-  At 4×, visibility.rs uses graphics hardware for large opaque batches with
-  compatible depth and alpha state. A resolve pass shades the winning
-  primitive against the prior enhanced color and depth. Other draws use
-  ordered compute. For small texture copies after large batches the native
-  pass draws the requested tiles first. The guest waits for their packed
-  bytes while the remaining tiles stay in GPU queue order.
+  enhanced.rs and enhanced.wgsl draw the scaled picture through hardware
+  render passes in FIFO order. Pipelines compile on worker threads. A draw
+  whose pipeline is not ready uses a general one that blends in the shader
+  and keeps the depth function, so new effects do not stall the game or
+  disappear. Nothing in this pass is visible to the guest.
+  shape.rs gives draw programs that fill a noticeable area a shader of
+  their own. Stages, combiners, formats and tests become constants there,
+  while addresses, sizes and colors are still read from the scene. The
+  general shader in general.wgsl draws until it is ready.
+  detail.rs tracks the enlarged versions of EFB copies. seam.rs closes gaps
+  below one pixel between flat shapes if they hold no native pixel centre.
+  EFB copies to memory stay on the GPU until the guest can observe them.
+  submit.rs owns queue writes and submissions on its own thread.
+  place.rs projects vertices with SSE and matches the scalar reference.
+  Colors and texture coordinates are computed only for surviving triangles.
   The default path keeps geometry on the CPU and uses xf.wgsl to light
   eligible visible single-channel strip triangles. It snapshots normal
   matrices and lighting state and reuses the host eye-space position.
@@ -244,7 +306,9 @@ can repeat the previous image. Check the XFB copy count for redraws.
   Real scenes can differ slightly between CPU and GPU due to
   floating-point interpolation. gpu.rs and scanout.wgsl
   convert packed YUV and scale the result independently.
-- Cardless saves use version 4. Saves with Slot A use version 5.
+- GameCube states without cards use version 4. Slot A alone uses version 5.
+  Slot B or Wii mode selects version 6 with both card transactions, optional
+  MEM2, IPC, open files and SD contents. Loading a state rewinds storage.
   State version 4 preserves extra coordinates and secondary colors for
   partially submitted primitives. Versions 2 and 3 load with the new
   attributes zeroed. Version 2 also starts with an empty palette until the
@@ -308,6 +372,18 @@ Compare identical checkpoints and inputs at both scales. The field rate
 includes repeated scanouts. Measure unique displayed images separately.
 
 ## Public hardware references
+
+The Wii implementation follows WiiBrew descriptions of
+[Broadway](https://wiibrew.org/wiki/Hardware/Broadway),
+[low memory](https://www.wiibrew.org/wiki/Memory_Map),
+[IPC](https://wiibrew.org/wiki/Hardware/IPC),
+[disc layout](https://wiibrew.org/wiki/Wiidisc),
+[disc I/O](https://wiibrew.org/wiki//dev/di),
+[files](https://wiibrew.org/wiki//dev/fs) and
+[SD I/O](https://wiibrew.org/wiki//dev/sdio).
+The public [libogc GX declarations](https://github.com/devkitPro/libogc/blob/master/gc/ogc/gx.h)
+define the logic operations. The card format follows
+[YAGCD chapter 12](https://hitmen.c02.at/files/yagcd/yagcd/chap12.html).
 
 [Yet Another GameCube Documentation](https://www.gc-forever.com/yagcd/)
 covers the [CPU](https://www.gc-forever.com/yagcd/chap3.html),

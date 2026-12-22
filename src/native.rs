@@ -3,7 +3,8 @@
 //! RAX, R10, R11 and XMM0..2 are scratch. Argument five is a read-only slot table.
 use crate::{Cpu, RAM, cpu::mask};
 use dynasmrt::{
-    AssemblyOffset, DynasmApi, DynasmLabelApi, ExecutableBuffer, dynasm, mmap::MutableBuffer,
+    AssemblyOffset, DynamicLabel, DynasmApi, DynasmLabelApi, ExecutableBuffer, dynasm,
+    mmap::MutableBuffer,
 };
 use std::{mem::offset_of, sync::Arc};
 type Assembler = dynasmrt::VecAssembler<dynasmrt::x64::X64Relocation>;
@@ -13,6 +14,81 @@ const CTR: i32 = offset_of!(Cpu, ctr) as i32;
 const LR: i32 = offset_of!(Cpu, lr) as i32;
 const XER: i32 = offset_of!(Cpu, xer) as i32;
 const FPR: i32 = offset_of!(Cpu, fpr) as i32;
+const TB_BASE: i32 = offset_of!(Cpu, tb_base) as i32;
+const NATIVE_ENTRY: i32 = offset_of!(Cpu, native_entry) as i32;
+const MEM2_DELTA: i32 = offset_of!(Cpu, mem2_delta) as i32;
+const LOCKED_DELTA: i32 = offset_of!(Cpu, locked_delta) as i32;
+const MEM2_SIZE: i32 = offset_of!(Cpu, mem2_size) as i32;
+const GATHER_BLOCK: i32 = offset_of!(Cpu, gather_block) as i32;
+
+/// GCX_NATIVE_GATHER_OFF: leave gather-pipe stores to the dispatcher (A/B).
+fn gather_native() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("GCX_NATIVE_GATHER_OFF").is_none())
+}
+
+/// Execute a run of `count` D-form stores (stw, stb, sth, stfs, psq_st)
+/// starting at `pc` whose head addresses the write-gather pipe, exactly as
+/// the dispatcher's store loop would: same instruction words from RAM, same
+/// bus cycle count for each store, and a stop after any store that reaches
+/// the native cycle limit or the bus deadline, or leaves an enabled
+/// interrupt pending. A member outside the gather pipe is not executed.
+/// Returns the stores executed, with bit 8 set when native code must exit.
+unsafe extern "win64" fn gather_run(cpu: *mut Cpu, pc: u32, count: u32, retired: u32) -> u32 {
+    // SAFETY: the dispatcher set bus_ptr to its live bus for this native
+    // run and native code holds no other reference across the call.
+    let cpu = unsafe { &mut *cpu };
+    // Without a live native call there is no bus: exit before the store.
+    if cpu.bus_ptr == 0 {
+        return 1 << 8;
+    }
+    let bus = unsafe { &mut *(cpu.bus_ptr as *mut crate::bus::Bus) };
+    let saved = bus.cycles;
+    // GX copies and a PI FIFO buffer overlapping this block can rewrite its
+    // code. Stop after such a store so the dispatcher revalidates it.
+    let block = cpu.gather_block as usize;
+    let fifo = (bus.reg(0x300c) & 0x3ffffe0) as usize..(bus.reg(0x3010) & 0x3ffffe0) as usize + 32;
+    let overlap = fifo.start < block + 128 && block < fifo.end;
+    let copies = bus.gx.copies;
+    let mut done = 0;
+    let mut stop = false;
+    while done < count {
+        let at = (pc.wrapping_add(4 * done) & 0x3fffffff) as usize;
+        let w = u32::from_be_bytes(bus.ram[at..at + 4].try_into().unwrap());
+        let op = w >> 26;
+        let a = (w >> 16 & 31) as usize;
+        let base = if a == 0 { 0 } else { cpu.gpr[a] };
+        let displacement = if op == 60 {
+            (w << 20) as i32 >> 20
+        } else {
+            w as i16 as i32
+        };
+        let addr = base.wrapping_add_signed(displacement);
+        if addr & 0x3fffffe0 != 0xc008000 {
+            stop = true;
+            break;
+        }
+        bus.cycles = cpu.native_entry + u64::from(retired + done);
+        cpu.pc = pc.wrapping_add(4 * done + 4);
+        if op == 60 {
+            cpu.quantized(w, addr, bus);
+        } else {
+            cpu.transfer(op, (w >> 21 & 31) as usize, a, addr, bus);
+        }
+        cpu.gather_stores += 1;
+        done += 1;
+        if bus.cycles + 1 >= cpu.native_until.min(bus.deadline)
+            || bus.irq && cpu.msr & 0x8000 != 0
+            || overlap
+            || bus.gx.copies != copies
+        {
+            stop = true;
+            break;
+        }
+    }
+    bus.cycles = saved;
+    done | u32::from(stop) << 8
+}
 const SLOTS: usize = 1 << 19;
 const HIGH_MIX: i32 = 0x51637;
 type Entry = unsafe extern "win64" fn(*mut Cpu, *mut u8, u32, u32, *const Slot, *const u32) -> u32;
@@ -100,7 +176,11 @@ impl Cache {
         }
     }
     #[inline(always)]
-    pub fn run(&mut self, cpu: &mut Cpu, ram: &mut [u8], p: usize, budget: u32) -> u32 {
+    /// Run native code at `p` (physical) for at most `budget` instructions.
+    /// The bus is borrowed exclusively for the whole call: native code and
+    /// gather_run reach it and its RAM only through pointers derived from
+    /// this one borrow, and no other reference to it is live meanwhile.
+    pub fn run(&mut self, cpu: &mut Cpu, bus: &mut crate::bus::Bus, p: usize, budget: u32) -> u32 {
         if !self.enabled || budget < 2 {
             return 0;
         }
@@ -135,7 +215,7 @@ impl Cache {
                 slot.hits += 1;
                 let threshold = 8 + ((self.count >> 12) as u16).pow(2);
                 if slot.hits >= threshold && self.count < 65536 {
-                    self.translate(pc, key, &ram[p..], &cpu.spr[912..920])
+                    self.translate(pc, key, &bus.ram[p..], &cpu.spr[912..920])
                 }
             }
             return 0;
@@ -148,16 +228,22 @@ impl Cache {
         // SAFETY: slots and their backing pages are immutable during execution.
         // Addresses in MEM1 are guarded by the emitter. The entry guard validates
         // all instruction bytes against the current RAM before retiring anything.
+        let bus: *mut crate::bus::Bus = bus;
+        // SAFETY: derived from the exclusive bus borrow; `bus` is not used
+        // through any other path until the native call returns.
+        let ram = unsafe { (*bus).ram.as_mut_ptr() };
+        cpu.bus_ptr = bus as usize;
         let retired = unsafe {
             entry(
                 cpu,
-                ram.as_mut_ptr(),
+                ram,
                 budget,
                 0,
                 self.slots.as_ptr(),
                 cpu.spr[912..=920].as_ptr(),
             )
         };
+        cpu.bus_ptr = 0;
         if retired == u32::MAX {
             self.slots[key] = Slot::default();
             self.pages[key] = None;
@@ -229,8 +315,20 @@ fn compile(start: u32, source: &[u8], gqr: &[u32]) -> Option<(u8, Vec<u8>)> {
     let mut checked_until = 0;
     let mut previous_offset = 0;
     let movbe = std::is_x86_feature_detected!("movbe");
+    // After a gather-pipe run handled by gather_run: resume here, at this
+    // instruction index, with no register forwarding.
+    let mut pending_skip: Option<(DynamicLabel, u32)> = None;
     let fma = std::is_x86_feature_detected!("fma");
     for bytes in source.as_chunks::<4>().0.iter().take(32) {
+        if let Some((label, at)) = pending_skip
+            && at == len
+        {
+            dynasm!(a;=>label);
+            pending_skip = None;
+            xmm0_pair = None;
+            eax_value = None;
+            comparison = false;
+        }
         let w = u32::from_be_bytes(*bytes);
         if Cpu::illegal_fp(w) {
             break;
@@ -316,12 +414,16 @@ fn compile(start: u32, source: &[u8], gqr: &[u32]) -> Option<(u8, Vec<u8>)> {
                     eax_value = Some(d);
                 }
             }
-            20 | 21 => {
+            20 | 21 | 23 => {
                 let m = mask(w) as i32;
                 if reg != Some(d) {
                     dynasm!(a;mov eax,[rcx+d])
                 }
-                if r != 0 {
+                if op == 23 {
+                    // CL supplies the variable shift. Keep the CPU pointer
+                    // live across the rotate, including when RA aliases RB.
+                    dynasm!(a;mov r10,rcx;mov ecx,[rcx+r];rol eax,cl;mov rcx,r10)
+                } else if r != 0 {
                     dynasm!(a;rol eax,(r/4) as i8)
                 }
                 dynasm!(a;and eax,m);
@@ -446,7 +548,11 @@ fn compile(start: u32, source: &[u8], gqr: &[u32]) -> Option<(u8, Vec<u8>)> {
                 }
                 dynasm!(a;cvtpd2ps xmm0,xmm0;cvtps2pd xmm0,xmm0;movupd [rcx+fd],xmm0)
             }
-            31 if matches!(x, 266 | 40 | 235 | 28 | 316 | 444 | 124 | 922 | 954) => {
+            31 if matches!(
+                x,
+                266 | 40 | 235 | 28 | 316 | 444 | 124 | 922 | 954 | 284 | 412
+            ) =>
+            {
                 let (s, t) = if matches!(x, 266 | 40 | 235) {
                     (l, d)
                 } else {
@@ -461,6 +567,9 @@ fn compile(start: u32, source: &[u8], gqr: &[u32]) -> Option<(u8, Vec<u8>)> {
                     316 => dynasm!(a;xor eax,[rcx+r]),
                     444 => dynasm!(a;or eax,[rcx+r]),
                     124 => dynasm!(a;or eax,[rcx+r];not eax),
+                    // eqv: NOT (rS XOR rB). orc: rS OR NOT rB.
+                    284 => dynasm!(a;xor eax,[rcx+r];not eax),
+                    412 => dynasm!(a;mov r10d,[rcx+r];not r10d;or eax,r10d),
                     922 => dynasm!(a;movsx eax,ax),
                     _ => dynasm!(a;movsx eax,al),
                 }
@@ -551,6 +660,52 @@ fn compile(start: u32, source: &[u8], gqr: &[u32]) -> Option<(u8, Vec<u8>)> {
                     ;leave:;mov eax,r9d;ret);
                 ended = true;
                 break;
+            }
+            31 if matches!(x, 11 | 75) => {
+                // The high word of the 64-bit product. MUL clobbers RDX,
+                // which holds the RAM pointer.
+                dynasm!(a;mov r11,rdx;mov eax,[rcx+l]);
+                if x == 11 {
+                    dynasm!(a;mul DWORD [rcx+r])
+                } else {
+                    dynasm!(a;imul DWORD [rcx+r])
+                }
+                dynasm!(a;mov eax,edx;mov rdx,r11;mov [rcx+d],eax);
+                if rc {
+                    dynasm!(a;test eax,eax);
+                    compare(&mut a, 0, true)
+                }
+            }
+            // dcbz: zero the aligned 32-byte line in MEM1 or Wii MEM2. A
+            // line overlapping this block, or any other address, takes the bus.
+            31 if x == 1014 => {
+                let miss = a.new_dynamic_label();
+                let mem2 = a.new_dynamic_label();
+                let ready = a.new_dynamic_label();
+                exits.push((miss, pc, len));
+                dynasm!(a;mov eax,[rcx+r]);
+                if l != 0 {
+                    dynasm!(a;add eax,[rcx+l])
+                }
+                let first = (start & 0x3fffffff).wrapping_sub(31);
+                dynasm!(a;lea r10d,[rax-0x40000000];cmp r10d,0x40000000;jb =>miss
+                    ;and eax,0x3fffffe0;cmp eax,RAM as i32-32;ja =>mem2
+                    ;lea r10d,[rax-first as i32];cmp r10d,128+31;jb =>miss;jmp =>ready
+                    ;=>mem2;lea r10d,[rax-0x10000000];cmp r10d,[rcx+MEM2_SIZE];jae =>miss
+                    ;mov eax,r10d;add rax,[rcx+MEM2_DELTA]
+                    ;=>ready;xor r10d,r10d
+                    ;mov [rdx+rax],r10;mov [rdx+rax+8],r10;mov [rdx+rax+16],r10;mov [rdx+rax+24],r10);
+            }
+            // mfspr/mftb TBL (268) and TBU (269): the interpreter's time base
+            // at this instruction, tb_base + cycles / 12, where the cycle
+            // count is the entry count plus the instructions retired so far.
+            31 if matches!(x, 339 | 371) && r == 32 && matches!(l, 48 | 52) => {
+                dynasm!(a;mov r11,rdx;mov rax,[rcx+NATIVE_ENTRY];add rax,r9;add rax,len as i32
+                    ;xor edx,edx;mov r10d,12;div r10;add rax,[rcx+TB_BASE];mov rdx,r11);
+                if l == 52 {
+                    dynasm!(a;shr rax,32);
+                }
+                dynasm!(a;mov [rcx+d],eax)
             }
             31 if matches!(x, 339 | 467) && r == 0 && matches!(l, 4 | 32 | 36) => {
                 let spr = match l {
@@ -773,9 +928,10 @@ fn compile(start: u32, source: &[u8], gqr: &[u32]) -> Option<(u8, Vec<u8>)> {
                 // load terminates the run and stores still exit at the
                 // exact instruction if they alias this block.
                 if len < checked_until {
+                    // RAX may hold a 64-bit MEM2 offset from the MEM1 base.
                     let delta = imm - previous_offset;
                     if delta != 0 {
-                        dynasm!(a;add eax,delta)
+                        dynasm!(a;add rax,delta)
                     }
                 } else {
                     let mut span = size;
@@ -840,15 +996,62 @@ fn compile(start: u32, source: &[u8], gqr: &[u32]) -> Option<(u8, Vec<u8>)> {
                     if op & 1 != 0 {
                         dynasm!(a;mov r11d,eax)
                     }
-                    dynasm!(a;lea r10d,[rax-0x40000000];cmp r10d,0x40000000;jb =>miss
-                    ;and eax,0x3fffffff;cmp eax,RAM as i32-span;ja =>miss);
+                    let mem2 = a.new_dynamic_label();
+                    let ready = a.new_dynamic_label();
+                    // Check the effective address before masking RAM aliases.
+                    // Only the E0000000 window maps the locked cache. DMA
+                    // accesses the same allocation between native runs.
+                    let locked = a.new_dynamic_label();
+                    dynasm!(a;cmp eax,0xe0000000u32 as i32;jae =>locked
+                    ;lea r10d,[rax-0x40000000];cmp r10d,0x40000000;jb =>miss
+                    ;and eax,0x3fffffff;cmp eax,RAM as i32-span;ja =>mem2);
                     // The same bounded range covers every store in this run.
                     // On overlap with the possible 32-word block, execute
                     // the first transfer on the bus and refetch from RAM.
+                    // Blocks only come from MEM1, so MEM2 stores never alias.
                     if has_store {
                         let first = (start & 0x3fffffff).wrapping_sub(span as u32 - 1);
                         dynasm!(a;lea r10d,[rax-first as i32];cmp r10d,127+span;jb =>miss);
                     }
+                    dynasm!(a;jmp =>ready;=>locked
+                        ;sub eax,0xe0000000u32 as i32;cmp eax,16384-span;ja =>miss
+                        ;add rax,[rcx+LOCKED_DELTA];jmp =>ready;=>mem2);
+                    // A run of plain stores whose head addresses the gather
+                    // pipe executes in gather_run, then resumes after the run.
+                    let words = source.as_chunks::<4>().0;
+                    let end = checked_until.max(len + 1).min(words.len() as u32);
+                    let plain = |j: u32| {
+                        matches!(
+                            u32::from_be_bytes(words[j as usize]) >> 26,
+                            36 | 38 | 44 | 52 | 60
+                        )
+                    };
+                    if gather_native()
+                        && !indexed
+                        && pending_skip.is_none()
+                        && (len..end).all(plain)
+                    {
+                        let other = a.new_dynamic_label();
+                        let skip = a.new_dynamic_label();
+                        let count = end - len;
+                        dynasm!(a;mov r10d,eax;and r10d,0x3fffffe0;cmp r10d,0x0c008000;jne =>other
+                            ;mov DWORD [rcx+GATHER_BLOCK],(start & 0x3fffffff) as i32
+                            ;sub rsp,0x58;mov [rsp+0x20],rcx;mov [rsp+0x28],rdx;mov [rsp+0x30],r8;mov [rsp+0x38],r9
+                            ;mov edx,pc as i32;mov r8d,count as i32;lea r9d,[r9+len as i32]
+                            ;mov rax,QWORD gather_run as *const () as i64;call rax
+                            ;mov rcx,[rsp+0x20];mov rdx,[rsp+0x28];mov r8,[rsp+0x30];mov r9,[rsp+0x38];add rsp,0x58
+                            ;test eax,0x100;jz =>skip
+                            ;movzx r10d,al;lea eax,[r9+r10+len as i32];shl r10d,2;add r10d,pc as i32
+                            ;mov [rcx+PC],r10d;ret
+                            ;=>other);
+                        pending_skip = Some((skip, end));
+                    }
+                    // Wii MEM2 (physical 0x10000000): the whole span must lie
+                    // inside it. RAX becomes the offset from the MEM1 base.
+                    dynasm!(a
+                        ;lea r10d,[rax-0x10000000];cmp r10d,0x04000000;jae =>miss
+                        ;add r10d,span;cmp r10d,[rcx+MEM2_SIZE];ja =>miss
+                        ;sub r10d,span;mov eax,r10d;add rax,[rcx+MEM2_DELTA];=>ready);
                 }
                 match op {
                     32 | 33 if movbe => dynasm!(a;movbe r10d,[rdx+rax];mov [rcx+d],r10d),
@@ -1052,6 +1255,9 @@ fn compile(start: u32, source: &[u8], gqr: &[u32]) -> Option<(u8, Vec<u8>)> {
     if len == 0 {
         return None;
     }
+    if let Some((label, _)) = pending_skip {
+        dynasm!(a;=>label);
+    }
     if !ended && len == 32 {
         dynasm!(a;add r9d,32);
         link(&mut a, start.wrapping_add(128));
@@ -1144,4 +1350,45 @@ fn compile(start: u32, source: &[u8], gqr: &[u32]) -> Option<(u8, Vec<u8>)> {
     }
     let flags = len as u8 | if stable { STABLE } else { 0 };
     Some((flags, guard.finalize().ok()?))
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::GameCube;
+
+    fn machine(words: &[u32]) -> GameCube {
+        let mut m = GameCube::new();
+        m.state.cpu.pc = 0x80003100;
+        for (i, &w) in words.iter().enumerate() {
+            m.state.bus.put(0x3100 + i * 4, w)
+        }
+        m
+    }
+
+    #[test]
+    fn native_eqv_and_orc_match_interpreter() {
+        // X-form logical ops with and without Rc, including RA aliasing RS
+        // and RA aliasing RB, against the interpreter.
+        let x = |s: u32, a: u32, b: u32, xo: u32, rc: u32| {
+            (31 << 26) | (s << 21) | (a << 16) | (b << 11) | (xo << 1) | rc
+        };
+        let code = [
+            0x38631235,
+            0x64848021,
+            x(3, 5, 4, 284, 0),
+            x(4, 4, 5, 284, 1),
+            x(5, 6, 3, 412, 0),
+            x(6, 5, 5, 412, 1),
+            0x4bffffe8,
+        ];
+        let mut m = machine(&code);
+        let mut reference = machine(&code);
+        reference.set_dynarec(false);
+        for cycles in [40001, 1003, 997] {
+            m.run_cycles(cycles).unwrap();
+            reference.run_cycles(cycles).unwrap();
+            assert!(m.save_state() == reference.save_state());
+        }
+        assert!(m.take_profile().native_instructions > 40000);
+    }
 }

@@ -303,6 +303,197 @@ fn native_matches_interpreter_and_detects_rewrites() {
 }
 #[cfg(all(feature = "dynarec", target_arch = "x86_64"))]
 #[test]
+fn native_variable_rotate_matches_interpreter() {
+    // Exercise wrap-around masks, Rc and destination overlap with RB.
+    let code = [
+        0x38630001,
+        0x64848021,
+        (23 << 26) | (4 << 21) | (5 << 16) | (3 << 11) | (27 << 6) | (9 << 1) | 1,
+        (23 << 26) | (4 << 21) | (5 << 16) | (5 << 11) | (31 << 1),
+        0x4bfffff0,
+    ];
+    let mut m = machine(&code);
+    let mut reference = machine(&code);
+    reference.set_dynarec(false);
+    for cycles in [40001, 1002, 1001] {
+        m.run_cycles(cycles).unwrap();
+        reference.run_cycles(cycles).unwrap();
+        assert!(m.save_state() == reference.save_state());
+    }
+    assert!(m.take_profile().native_instructions > 40000);
+}
+#[cfg(all(feature = "dynarec", target_arch = "x86_64"))]
+#[test]
+fn native_locked_cache_matches_bus_at_window_edges() {
+    // stw, lwz, increment, repeat. The physical low bits alone do not
+    // grant access to locked cache. A crossing word must miss entirely.
+    let code = [0x90830000, 0x80a30000, 0x38840001, 0x4bfffff4];
+    let mut m = machine(&code);
+    let mut reference = machine(&code);
+    reference.set_dynarec(false);
+    for addr in [
+        0xe0000000, 0xe0003ffc, 0xe0003ffd, 0xe0004000, 0x20000000, 0xa0000000,
+    ] {
+        for s in [&mut m, &mut reference] {
+            s.state.cpu.gpr[3] = addr;
+            s.run_cycles(8000).unwrap();
+        }
+        assert_eq!(m.state.cpu.gpr, reference.state.cpu.gpr);
+        assert_eq!(m.state.bus.locked, reference.state.bus.locked);
+    }
+    assert!(m.take_profile().native_instructions > 14000);
+}
+// Native transfers reach Wii MEM2 directly. Spans crossing its end and a
+// GameCube without MEM2 must take the bus exactly like the interpreter.
+#[cfg(all(feature = "dynarec", target_arch = "x86_64"))]
+#[test]
+fn native_mem2_transfers_match_interpreter() {
+    for (base, wii) in [
+        (0x9000_1000u32, true),
+        (0x93ff_fff0, true),
+        (0x9000_1000, false),
+        (0x8000_4000, false),
+    ] {
+        let lis = |r: u32, v: u32| (15 << 26) | (r << 21) | (v >> 16);
+        let ori = |r: u32, v: u32| (24 << 26) | (r << 21) | (r << 16) | (v & 0xffff);
+        let code = [
+            lis(3, base),
+            ori(3, base),
+            lis(11, base),
+            ori(11, base.wrapping_add(8)),
+            0x39000004, // li r8,4
+            0x80830000, // lwz r4,0(r3)
+            0x38840001, // addi r4,r4,1
+            0x90830000, // stw r4,0(r3)
+            0x88a30005, // lbz r5,5(r3)
+            0x38a50003, // addi r5,r5,3
+            0x98a30005, // stb r5,5(r3)
+            0xa0c30008, // lhz r6,8(r3)
+            0x38c60007, // addi r6,r6,7
+            0xb0c3000a, // sth r6,10(r3)
+            0xc0230000, // lfs f1,0(r3)
+            0xd023000c, // stfs f1,12(r3)
+            0x7ce3402e, // lwzx r7,r3,r8
+            0x7ce72214, // add r7,r7,r4
+            0x7ce3412e, // stwx r7,r3,r8
+            0x854b0004, // lwzu r10,4(r11)
+            0x396bfffc, // addi r11,r11,-4
+            0x7d4a3a14, // add r10,r10,r7
+            0x914b0000, // stw r10,0(r11)
+            0x7c0b47ec, // dcbz r11,r8
+            0x4bffffb4, // b -76
+        ];
+        let mut m = machine(&code);
+        let mut reference = machine(&code);
+        reference.set_dynarec(false);
+        for sys in [&mut m, &mut reference] {
+            sys.state.cpu.msr |= 0x2000;
+            if wii {
+                // Wii mode fills low memory, including the code at 0x3100.
+                sys.state.bus.enable_wii();
+                for (i, &w) in code.iter().enumerate() {
+                    sys.state.bus.put(0x3100 + i * 4, w)
+                }
+            }
+        }
+        for cycles in [40000, 15000, 321, 7777] {
+            m.run_cycles(cycles).unwrap();
+            reference.run_cycles(cycles).unwrap();
+            assert_eq!(m.cpu().gpr, reference.cpu().gpr, "{base:08x} {wii}");
+            assert!(m.save_state() == reference.save_state(), "{base:08x} {wii}");
+        }
+        assert!(
+            m.take_profile().native_instructions > 20000,
+            "{base:08x} {wii}"
+        );
+        if wii && base == 0x9000_1000 {
+            let mem2 = m.mem2().unwrap();
+            assert_ne!(mem2[0x1000..0x1004], [0; 4]);
+        }
+    }
+}
+// Runs of plain stores to the write-gather pipe execute inside native code.
+// Bytes, FIFO pointers, GX state and cycle-exact stops must match the
+// interpreter, including budgets that end in the middle of a run.
+#[cfg(all(feature = "dynarec", target_arch = "x86_64"))]
+#[test]
+fn native_gather_pipe_runs_match_interpreter() {
+    let code = [
+        0x3c60cc00, // lis r3,0xcc00
+        0x60638000, // ori r3,r3,0x8000
+        0x38800061, // li r4,0x61 (BP write)
+        0x3ca04f00, // lis r5,0x4f00
+        0x98830000, // stb r4,0(r3)
+        0x90a30000, // stw r5,0(r3)
+        0x98830000, // stb r4,0(r3)
+        0xd0230000, // stfs f1,0(r3)
+        0x98830000, // stb r4,0(r3)
+        0xf0430000, // psq_st f2,0(r3),0,0
+        0x38a50001, // addi r5,r5,1
+        0x4bffffe4, // b -28
+    ];
+    // No FIFO, a FIFO elsewhere in RAM, and one right behind the code
+    // inside the running block's window (stores must stop each time).
+    for fifo in [None, Some(0x0010_0000u32), Some(0x0000_3140)] {
+        let mut m = machine(&code);
+        let mut reference = machine(&code);
+        reference.set_dynarec(false);
+        for sys in [&mut m, &mut reference] {
+            sys.state.cpu.msr |= 0x2000;
+            // 2.0f is BP register 0x40; the second lane is four NOPs.
+            sys.state.cpu.fpr[1] = [2f64.to_bits(); 2];
+            sys.state.cpu.fpr[2] = [2f64.to_bits(), 0f64.to_bits()];
+            if let Some(base) = fifo {
+                let b = &mut sys.state.bus;
+                b.write(0xcc00300c, 4, base);
+                b.write(0xcc003010, 4, base + 0xffe0);
+                b.write(0xcc003014, 4, base);
+            }
+        }
+        for cycles in [40000, 15000, 321, 7777, 5] {
+            m.run_cycles(cycles).unwrap();
+            reference.run_cycles(cycles).unwrap();
+            assert_eq!(m.cpu().gpr, reference.cpu().gpr, "fifo {fifo:?}");
+            assert_eq!(m.cpu().pc, reference.cpu().pc, "fifo {fifo:?}");
+            assert!(m.save_state() == reference.save_state(), "fifo {fifo:?}");
+        }
+        let profile = m.take_profile();
+        assert!(profile.bus_stores > 10000, "{profile:?}");
+        assert!(profile.native_instructions > 20000, "{profile:?}");
+    }
+}
+// Frame pacing loops read the time base and scale it with a high-word
+// multiply. Native code must see exactly the interpreter's time base.
+#[cfg(all(feature = "dynarec", target_arch = "x86_64"))]
+#[test]
+fn native_time_base_and_high_multiplies_match_interpreter() {
+    let code = [
+        0x7c8c42e6, // mftb r4 (TBL)
+        0x7cac42a6, // mfspr r5,TBL
+        0x7ccd42a6, // mfspr r6,TBU
+        0x7ce41816, // mulhwu r7,r4,r3
+        0x7d052097, // mulhw. r8,r5,r4
+        0x7c633a14, // add r3,r3,r7
+        0x38630777, // addi r3,r3,0x777
+        0x4bffffe4, // b -28
+    ];
+    let mut m = machine(&code);
+    let mut reference = machine(&code);
+    reference.set_dynarec(false);
+    for sys in [&mut m, &mut reference] {
+        sys.state.cpu.tb_base = 0x0001_2345_ffff_ff00;
+    }
+    for cycles in [40000, 15000, 321, 7777] {
+        m.run_cycles(cycles).unwrap();
+        reference.run_cycles(cycles).unwrap();
+        assert_eq!(m.cpu().gpr, reference.cpu().gpr);
+        assert!(m.save_state() == reference.save_state());
+    }
+    assert_eq!(m.cpu().gpr[6], 0x0001_2346);
+    assert!(m.take_profile().native_instructions > 50000);
+}
+#[cfg(all(feature = "dynarec", target_arch = "x86_64"))]
+#[test]
 fn wide_guards_and_forwarded_cr_match_interpreter() {
     // Include a vector tail overlapping the previous load. A register
     // comparison writes CR2 while the branch still consumes CR0.
@@ -398,10 +589,52 @@ fn fifo_triangle(m: &mut GameCube) {
     }
     assert_eq!(b.gx.triangles, 1);
     assert_eq!(b.gx.copies, 1);
-    // Guest RAM must be current before synchronizing the private EFB mirror.
+    // The field's end completes display copies in guest RAM, without
+    // synchronizing the private EFB mirror.
+    b.settle(true);
     assert_eq!(b.read(0x100000 + (640 * 30 + 30) * 2, 4), 0x525a52f0);
     b.gx.flush();
     assert_eq!(b.gx.efb[640 * 30 + 30], 0xff0000);
+    m.run_frame().unwrap()
+}
+// `count` identical opaque LEQUAL triangles on pixels 0..8 in one material
+// state, then the same display copy as `fifo_triangle`. The batch has coverage
+// class 1, which lets scales of 4x and above take the visibility path.
+fn fifo_opaque_batch(m: &mut GameCube, count: u32) {
+    let b = &mut m.state.bus;
+    b.write(0xcc002002, 2, 1);
+    b.write(0xcc00201c, 4, 0x100000);
+    b.write(0xcc002048, 2, 0x2828);
+    let mut bytes = Vec::new();
+    for (reg, val) in [(0x50, 0x2200u32), (0x70, 5 << 14 | 8)] {
+        bytes.extend([8, reg]);
+        bytes.extend(val.to_be_bytes());
+    }
+    // PE_ZMODE: compare enabled, LEQUAL, depth updates enabled.
+    bytes.push(0x61);
+    bytes.extend(0x40000017u32.to_be_bytes());
+    for _ in 0..count {
+        bytes.extend([0x90, 0, 3]);
+        for (x, y) in [(0f32, 0f32), (8., 0.), (0., 8.)] {
+            bytes.extend(x.to_be_bytes());
+            bytes.extend(y.to_be_bytes());
+            bytes.extend([255, 0, 0, 255])
+        }
+    }
+    for bp in [
+        0x4a000000u32 | (479 << 10) | 639,
+        0x4b008000,
+        0x4d000028,
+        0x52004000,
+        0x45000002,
+    ] {
+        bytes.push(0x61);
+        bytes.extend(bp.to_be_bytes())
+    }
+    for x in bytes {
+        b.write(0xcc008000, 1, x as u32)
+    }
+    assert_eq!(b.gx.triangles, u64::from(count));
     m.run_frame().unwrap()
 }
 #[test]
@@ -808,16 +1041,20 @@ fn presentation_is_not_guest_state() {
         ..Default::default()
     });
     m.set_scale(8);
-    assert_eq!(m.scale(), 4);
+    assert_eq!(m.scale(), 8);
     let filtered = m.framebuffer().0.to_vec();
     assert!(filtered != original);
     assert!(m.save_state() == state);
     m.run_frame().unwrap();
     m.load_state(&state).unwrap();
-    assert_eq!(m.scale(), 4);
+    assert_eq!(m.scale(), 8);
     assert!(m.present_opts().anti_alias);
     assert!(m.native_preview().0 == original);
     assert!(m.framebuffer().0 == filtered);
+    m.set_scale(9);
+    assert_eq!(m.scale(), 8);
+    m.set_scale(5);
+    assert_eq!(m.scale(), 5);
     m.set_scale(0);
     assert_eq!(m.scale(), 1)
 }
@@ -894,6 +1131,22 @@ fn cp_breakpoint_latches_until_disarmed() {
 }
 
 #[cfg(feature = "host-gpu")]
+fn wait_for_scale(m: &mut GameCube, scale: u32) {
+    // These single-draw fixtures require the enhanced path on their first
+    // draw. The startup test exercises the nonblocking path independently.
+    m.set_scale(scale);
+    let start = std::time::Instant::now();
+    while !m.scale_shaders_ready() {
+        m.poll_picture();
+        assert!(
+            m.gpu_active() && start.elapsed().as_secs() < 30,
+            "{}",
+            m.gpu_note()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+}
+#[cfg(feature = "host-gpu")]
 #[test]
 #[ignore = "requires a GPU"]
 fn scaled_triangle_covers_subpixels_and_preserves_state() {
@@ -912,8 +1165,8 @@ fn scaled_triangle_covers_subpixels_and_preserves_state() {
             m.gpu_note()
         )
     }
-    for k in 2..=4 {
-        m.set_scale(k);
+    for k in 2..=crate::video::MAX_SCALE {
+        wait_for_scale(&mut m, k);
         m.set_present_opts(PresentOpts {
             smooth: false,
             ..Default::default()
@@ -929,6 +1182,16 @@ fn scaled_triangle_covers_subpixels_and_preserves_state() {
                 "{}",
                 m.gpu_note()
             )
+        }
+        // The subpixel colors below are only available from the enhanced
+        // target. Devices that cannot allocate it present the native frame.
+        let engine = m.state.bus.gx.engine.as_ref().unwrap();
+        if engine.max_scale() >= k as u32 {
+            assert!(
+                engine.scanout(&m.state.video).is_some(),
+                "missing enhanced {}x target",
+                k
+            );
         }
         let (pixels, w, _) = m.framebuffer();
         let row = 127 * k * w + 128 * k;
@@ -948,6 +1211,212 @@ fn scaled_triangle_covers_subpixels_and_preserves_state() {
                 .is_none()
         );
     }
+}
+
+#[cfg(feature = "host-gpu")]
+#[test]
+#[ignore = "requires a GPU"]
+fn high_scale_visibility_path_covers_5x_to_8x() {
+    let _guard = crate::gpu::ADAPTER_TEST.lock().unwrap();
+    let mut m = machine(&[0x48000000]);
+    let initial = m.save_state();
+    fifo_opaque_batch(&mut m, 1024);
+    let reference = m.save_state();
+    m.set_renderer_gpu(true);
+    let start = std::time::Instant::now();
+    while m.state.bus.gx.engine.is_none() {
+        m.poll_picture();
+        assert!(
+            m.gpu_active() && start.elapsed().as_secs() < 30,
+            "{}",
+            m.gpu_note()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    for k in [5, 8] {
+        wait_for_scale(&mut m, k);
+        m.set_present_opts(PresentOpts {
+            smooth: false,
+            ..Default::default()
+        });
+        m.load_state(&initial).unwrap();
+        let before = m.state.bus.gx.engine.as_ref().unwrap().hardware_triangles;
+        fifo_opaque_batch(&mut m, 1024);
+        m.refresh_picture();
+        let supported = m.state.bus.gx.engine.as_ref().unwrap().max_scale();
+        while m.framebuffer().1 != 640 * k as usize {
+            m.poll_picture();
+            assert!(
+                m.gpu_active() && start.elapsed().as_secs() < 60,
+                "{}",
+                m.gpu_note()
+            )
+        }
+        let engine = m.state.bus.gx.engine.as_ref().unwrap();
+        assert!(!engine.failed, "{:?}", engine.fault);
+        println!("scale {k}x: enhanced ceiling {supported}x");
+        if supported >= k {
+            assert_eq!(engine.hardware_triangles - before, 1024);
+            let (pixels, w, _) = m.framebuffer();
+            assert_eq!(pixels[w + 1], 0xff0000);
+            let far = 12 * k as usize;
+            assert_eq!(pixels[far * w + far], 0);
+            assert!(engine.scanout(&m.state.video).is_some());
+        } else {
+            assert!(engine.scale_note().is_some());
+            assert!(engine.scanout(&m.state.video).is_none());
+        }
+        assert!(m.save_state() == reference);
+    }
+    m.set_renderer_gpu(false);
+}
+
+// The IPL builds each XFB from two display copies, the lower band copied
+// from the top of the EFB after the upper one. Scaled output must compose
+// both bands instead of falling back to the native picture.
+#[cfg(feature = "host-gpu")]
+#[test]
+#[ignore = "requires a GPU"]
+fn banded_display_copies_compose_one_enhanced_picture() {
+    let _guard = crate::gpu::ADAPTER_TEST.lock().unwrap();
+    let mut m = machine(&[0x48000000]);
+    m.set_renderer_gpu(true);
+    let start = std::time::Instant::now();
+    while !m.raster_ready() {
+        m.poll_picture();
+        assert!(
+            m.gpu_active() && start.elapsed().as_secs() < 30,
+            "{}",
+            m.gpu_note()
+        )
+    }
+    let k = 2;
+    wait_for_scale(&mut m, k as u32);
+    m.set_present_opts(PresentOpts {
+        smooth: false,
+        ..Default::default()
+    });
+    let b = &mut m.state.bus;
+    b.write(0xcc002002, 2, 1);
+    b.write(0xcc00201c, 4, 0x100000);
+    b.write(0xcc002048, 2, 0x2828);
+    let mut bytes = Vec::new();
+    for (reg, val) in [(0x50, 0x2200u32), (0x70, 5 << 14 | 8)] {
+        bytes.extend([8, reg]);
+        bytes.extend(val.to_be_bytes());
+    }
+    // Red upper band to XFB rows 0..240, then green lower band from the
+    // same EFB rows to XFB rows 240..480 (1280 bytes per row).
+    for (color, dest) in [
+        ([255, 0, 0, 255], 0x100000u32),
+        ([0, 255, 0, 255], 0x100000 + 240 * 1280),
+    ] {
+        bytes.extend([0x90, 0, 3]);
+        for (x, y) in [(16f32, 16f32), (240., 16.), (16., 240.)] {
+            bytes.extend(x.to_be_bytes());
+            bytes.extend(y.to_be_bytes());
+            bytes.extend(color)
+        }
+        for bp in [
+            0x4a000000u32 | (239 << 10) | 639,
+            0x4b000000 | dest >> 5,
+            0x4d000028,
+            0x52004000,
+            0x45000002,
+        ] {
+            bytes.push(0x61);
+            bytes.extend(bp.to_be_bytes())
+        }
+    }
+    for x in bytes {
+        b.write(0xcc008000, 1, x as u32)
+    }
+    assert_eq!(b.gx.copies, 2);
+    m.run_frame().unwrap();
+    m.refresh_picture();
+    while m.framebuffer().1 != 640 * k {
+        m.poll_picture();
+        assert!(
+            m.gpu_active() && start.elapsed().as_secs() < 60,
+            "{}",
+            m.gpu_note()
+        )
+    }
+    let engine = m.state.bus.gx.engine.as_ref().unwrap();
+    assert!(
+        engine.scanout(&m.state.video).is_some(),
+        "bands not composed"
+    );
+    let (pixels, w, _) = m.framebuffer();
+    assert_eq!(pixels[30 * k * w + 30 * k], 0xff0000);
+    assert_eq!(pixels[270 * k * w + 30 * k], 0x00ff00);
+    assert_eq!(pixels[250 * k * w + 250 * k], 0);
+    m.set_renderer_gpu(false);
+}
+
+#[cfg(feature = "host-gpu")]
+#[test]
+#[ignore = "requires a GPU"]
+fn limited_device_falls_back_cleanly_at_8x() {
+    let _guard = crate::gpu::ADAPTER_TEST.lock().unwrap();
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        ..Default::default()
+    }))
+    .unwrap();
+    let caps = adapter.limits();
+    println!(
+        "adapter {} supports: storage binding {} buffer {} texture {}",
+        adapter.get_info().name,
+        caps.max_storage_buffer_binding_size,
+        caps.max_buffer_size,
+        caps.max_texture_dimension_2d
+    );
+    // Room for the color plane of a display copy at 7x, but not at 8x.
+    let limit = 80 << 20;
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        required_limits: wgpu::Limits {
+            max_storage_buffer_binding_size: limit,
+            ..Default::default()
+        },
+        ..Default::default()
+    }))
+    .unwrap();
+    let limits = device.limits();
+    let binding = u64::from(limits.max_storage_buffer_binding_size);
+    let bytes = |k: u32| 640u64 * 528 * 4 * u64::from(k) * u64::from(k);
+    let ceiling = (2..=crate::video::MAX_SCALE)
+        .rev()
+        .find(|&k| {
+            bytes(k) <= binding
+                && bytes(k) <= limits.max_buffer_size
+                && 640 * k <= limits.max_texture_dimension_2d
+                && 528 * k <= limits.max_texture_dimension_2d
+        })
+        .unwrap_or(1);
+    assert_eq!(ceiling, 7, "these limits allow 7x and refuse 8x");
+    println!(
+        "limits: storage binding {binding} buffer {} texture {}",
+        limits.max_buffer_size, limits.max_texture_dimension_2d
+    );
+    let mut m = machine(&[0x48000000]);
+    m.set_gpu_device(&device, &queue);
+    assert_eq!(m.state.bus.gx.engine.as_ref().unwrap().max_scale(), 7);
+    m.set_scale(8);
+    fifo_triangle(&mut m);
+    assert!(m.gpu_active());
+    let engine = m.state.bus.gx.engine.as_ref().unwrap();
+    assert!(!engine.failed, "{:?}", engine.fault);
+    assert!(engine.scanout(&m.state.video).is_none());
+    assert!(m.gpu_note().contains("up to 7x"), "{}", m.gpu_note());
+    // The shared texture still presents the native frame at the requested 8x.
+    let texture = m.gpu_texture().unwrap();
+    assert_eq!((texture.width(), texture.height()), (640 * 8, 480 * 8));
+    let (pixels, w, _) = m.direct_snapshot().unwrap().unwrap();
+    assert!(pixels[30 * 8 * w + 30 * 8] >> 16 >= 250);
+    assert_eq!(pixels[250 * 8 * w + 250 * 8], 0);
+    m.set_renderer_gpu(false);
 }
 
 #[test]
@@ -1142,7 +1611,13 @@ fn fifo_store_exits_keep_bus_order_and_budget() {
         s.run_cycles(12349).unwrap();
         assert_eq!(s.state.bus.half(0x100e), 0x1234);
     }
-    assert!(m.take_profile().dispatches > 500);
+    // Gather-pipe stores run inside native code; the dispatcher no longer
+    // has to take them one exit at a time.
+    let profile = m.take_profile();
+    assert!(
+        profile.bus_stores > 500 && profile.native_instructions > 500,
+        "{profile:?}"
+    );
     assert!(m.save_state() == r.save_state())
 }
 
@@ -1239,7 +1714,7 @@ fn texel_units_secondary_channel_and_tev_compare() {
     g.xf[0x103f] = 2;
     g.bp[0x28] = 64 + 8 + 128;
     g.bp[0xc0] = 0x1b8faf;
-    let mut uv = [[0.; 2]; 4];
+    let mut uv = [[0.; 2]; 8];
     uv[1] = [1., 0.];
     let ras = [[0; 4], [33, 69, 99, 255]];
     assert_eq!(
@@ -1614,4 +2089,112 @@ fn adjacent_memory_guard_observes_boundaries_and_base_writes() {
     }
     assert_eq!(m.cpu().gpr, other.cpu().gpr);
     assert_eq!(m.cpu().gpr[6], 0x55667788);
+}
+
+#[test]
+fn slot_b_independent_exi_and_state() {
+    let mut m = machine(&[0x48000000]);
+    let card = formatted_card(512 << 10, false).unwrap();
+    m.mount_card(&card).unwrap();
+    m.mount_card_in(Slot::B, &card).unwrap();
+    let b = &mut m.state.bus;
+    let base = 0xcc006814;
+    b.write(base, 4, 0x880);
+    b.write(base + 16, 4, 0xf2005000);
+    b.write(base + 12, 4, 0x35);
+    b.write(base + 16, 4, 0x006a0000);
+    b.write(base + 12, 4, 0x15);
+    b.write(base, 4, 0);
+    assert_eq!(m.card_in(Slot::B).unwrap()[0xa000], 0x6a);
+    assert_eq!(m.memory_card().unwrap()[0xa000], 0xff);
+    let snap = m.save_state();
+    let second = m.eject_card_in(Slot::B).unwrap();
+    m.load_state(&snap).unwrap();
+    assert_eq!(m.card_in(Slot::B).unwrap(), second);
+    assert_eq!(m.memory_card().unwrap(), card);
+}
+
+#[test]
+fn wii_state_keeps_pending_completions() {
+    let mut m = machine(&[0x48000000]);
+    m.state.bus.enable_wii();
+    m.state
+        .bus
+        .wii
+        .as_mut()
+        .unwrap()
+        .storage
+        .done
+        .push_back((0x8040, 42));
+    let bytes = m.save_state();
+    assert_eq!(bytes[8], 10);
+    m.state.bus.wii.as_mut().unwrap().storage.done.clear();
+    m.load_state_keep_saves(&bytes).unwrap();
+    assert_eq!(
+        m.state.bus.wii.as_ref().unwrap().storage.done.front(),
+        Some(&(0x8040, 42))
+    );
+}
+#[test]
+fn wii_ipc_file_and_sd_roundtrip() {
+    fn ipc(b: &mut Bus, words: [u32; 8]) -> i32 {
+        for (i, w) in words.iter().enumerate() {
+            b.write(0xd0001000 + 4 * i as u32, 4, *w)
+        }
+        b.write(0xcd000034, 4, 1 << 30);
+        b.write(0xcd000000, 4, 0x10001000);
+        b.write(0xcd000004, 4, 0x31);
+        assert_eq!(b.read(0xcd000004, 4), 0x36);
+        assert_eq!(b.read(0xcd000008, 4), 0x10001000);
+        assert_eq!(b.read(0xcd000030, 4), 1 << 30);
+        assert_eq!(b.read(0x90001000, 4), 8);
+        b.write(0xcd000004, 4, 0x36);
+        b.write(0xcd000030, 4, 1 << 30);
+        assert_eq!(b.read(0xcd000030, 4), 0);
+        b.read(0x10001004, 4) as i32
+    }
+    let mut m = machine(&[0x48000000]);
+    assert!(m.mount_sd(&[0; 512]).is_err());
+    m.state.bus.enable_wii();
+    m.mount_sd(&[0; 1024]).unwrap();
+    let b = &mut m.state.bus;
+    b.ram[0x5000..0x5008].copy_from_slice(b"/dev/fs\0");
+    b.ram[0x5106..0x5110].copy_from_slice(b"/tmp/save\0");
+    assert_eq!(ipc(b, [1, 0, 0, 0x5000, 0, 0, 0, 0]), 0);
+    assert_eq!(ipc(b, [6, 0, 0, 9, 0x5100, 74, 0, 0]), 0);
+    assert_eq!(ipc(b, [1, 0, 0, 0x5106, 3, 0, 0, 0]), 1);
+    b.put(0x5300, 0x1234abcd);
+    assert_eq!(ipc(b, [4, 0, 1, 0x5300, 4, 0, 0, 0]), 4);
+    assert_eq!(ipc(b, [5, 0, 1, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(ipc(b, [3, 0, 1, 0x10002000, 8, 0, 0, 0]), 4);
+    assert_eq!(b.read(0xd0002000, 4), 0x1234abcd);
+    b.ram[0x5400..0x5410].copy_from_slice(b"/dev/sdio/slot0\0");
+    assert_eq!(ipc(b, [1, 0, 0, 0x5400, 0, 0, 0, 0]), 2);
+    for (i, v) in [24, 0, 0, 512, 1, 512, 0x10002000].into_iter().enumerate() {
+        b.put(0x5500 + i * 4, v);
+    }
+    assert_eq!(ipc(b, [6, 0, 2, 7, 0x5500, 36, 0x5600, 16]), 0);
+    b.put(0x5500, 17);
+    b.put(0x5518, 0x6000);
+    assert_eq!(ipc(b, [6, 0, 2, 7, 0x5500, 36, 0x5600, 16]), 0);
+    assert_eq!(b.read(0x6000, 4), 0x1234abcd);
+    b.put(0x550c, 1024);
+    assert!(ipc(b, [6, 0, 2, 7, 0x5500, 36, 0x5600, 16]) < 0);
+    let mut archive = m.wii_saves().unwrap();
+    let mut fresh = machine(&[0x48000000]);
+    fresh.state.bus.enable_wii();
+    fresh.load_wii_saves(&archive).unwrap();
+    archive[12] ^= 1;
+    assert!(fresh.load_wii_saves(&archive).is_err());
+    let b = &mut fresh.state.bus;
+    b.ram[0x5000..0x500a].copy_from_slice(b"/tmp/save\0");
+    assert_eq!(ipc(b, [1, 0, 0, 0x5000, 1, 0, 0, 0]), 0);
+    assert_eq!(ipc(b, [3, 0, 0, 0x5100, 4, 0, 0, 0]), 4);
+    assert_eq!(b.read(0x5100, 4), 0x1234abcd);
+    let sd = m.eject_sd().unwrap();
+    fresh.mount_sd(&sd).unwrap();
+    assert_eq!(
+        &fresh.sd_card().unwrap()[512..516],
+        &0x1234abcdu32.to_be_bytes()
+    );
 }

@@ -150,19 +150,42 @@ impl Transform {
     pub fn triangle(&mut self, dst: u32, [a, b, c]: [u32; 3]) {
         self.jobs.push([dst, a, b, c]);
     }
-    pub fn dispatch(&mut self, queue: &Queue, encoder: &mut CommandEncoder) -> u64 {
+    /// Take the queued work, leaving `spare` for the next batch.
+    pub fn batch(&mut self, mut spare: Vec<u32>) -> Option<Batch> {
         if self.jobs.is_empty() {
-            return 0;
+            return None;
         }
         self.data[0] = self.data.len() as u32;
         self.data[1] = self.jobs.len() as u32 * 3;
         self.data.extend_from_slice(self.jobs.as_flattened());
         self.total += self.jobs.len() as u64;
+        spare.clear();
+        spare.resize(2, 0);
+        self.jobs.clear();
+        // Nothing may refer to the old list any more.
+        self.generation = self.generation.wrapping_add(1).max(1);
+        self.invalidate();
+        Some(Batch {
+            pipeline: self.pipeline.clone(),
+            group: self.group.clone(),
+            buffer: self.buffer.clone(),
+            data: std::mem::replace(&mut self.data, spare),
+        })
+    }
+}
+/// Transforms of one batch, ready for submission from any thread.
+pub(crate) struct Batch {
+    pipeline: ComputePipeline,
+    group: BindGroup,
+    buffer: Buffer,
+    pub data: Vec<u32>,
+}
+impl Batch {
+    pub fn encode(&self, queue: &Queue, encoder: &mut CommandEncoder) {
         queue.write_buffer(&self.buffer, 0, bytemuck::cast_slice(&self.data));
         let mut pass = encoder.begin_compute_pass(&Default::default());
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &self.group, &[]);
         pass.dispatch_workgroups(self.data[1].div_ceil(64), 1, 1);
-        (self.data.len() * 4) as u64
     }
 }

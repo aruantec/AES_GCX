@@ -1,7 +1,30 @@
 use aruangcx::GameCube;
 fn main() -> Result<(), String> {
     let mut args = std::env::args_os().skip(1);
-    let mut m = GameCube::load(args.next().ok_or("probe <file> [fields]")?)?;
+    let path = args.next().ok_or("probe <file> [fields]")?;
+    if std::env::var_os("GCX_WII_INFO").is_some() {
+        let disc = aruangcx::WiiDisc::open(std::path::Path::new(&path))?;
+        let header = disc.header();
+        let name = String::from_utf8_lossy(&header[32..96]);
+        println!(
+            "{} {:?} {} bytes, {} ({})",
+            String::from_utf8_lossy(&header[..6]),
+            disc.container(),
+            disc.size(),
+            name.split('\0').next().unwrap().trim(),
+            if header[0x61] == 0 {
+                "encrypted"
+            } else {
+                "plain"
+            }
+        );
+        return Ok(());
+    }
+    let mut m = if std::env::var_os("GCX_WII_DOL").is_some() {
+        GameCube::load_wii_dol(path)?
+    } else {
+        GameCube::load(path)?
+    };
     let n = args
         .next()
         .map(|s| s.to_string_lossy().parse::<usize>())
@@ -11,6 +34,35 @@ fn main() -> Result<(), String> {
     if std::env::var_os("GCX_INTERPRETER").is_some() {
         m.set_dynarec(false);
     }
+    // Boot through an owner-supplied IPL copy, then continue with the
+    // prepared disc machine once the IPL requests the apploader.
+    let mut ipl_game = None;
+    if let Some(rom) = std::env::var_os("GCX_IPL") {
+        let rom = std::fs::read(rom).map_err(|e| e.to_string())?;
+        let boot = m.ipl_startup(rom)?;
+        ipl_game = Some(std::mem::replace(&mut m, boot));
+    }
+    let saves = std::env::var_os("GCX_SAVE_DIR").map(std::path::PathBuf::from);
+    if let Some(root) = &saves {
+        if [
+            "GCX_STATE",
+            "GCX_CARD_IN",
+            "GCX_BLANK_CARD",
+            "GCX_FORMATTED_CARD",
+            "GCX_CARD_B_IN",
+            "GCX_FORMATTED_CARD_B",
+            "GCX_WII_SAVES_IN",
+            "GCX_SD_IN",
+        ]
+        .iter()
+        .any(|k| std::env::var_os(k).is_some())
+        {
+            return Err(
+                "Use GCX_SAVE_DIR alone or load a state and individual images separately".into(),
+            );
+        }
+        open_saves(&mut m, root)?;
+    }
     if let Some(path) = std::env::var_os("GCX_STATE") {
         m.load_state(&std::fs::read(path).map_err(|e| e.to_string())?)?
     }
@@ -18,6 +70,25 @@ fn main() -> Result<(), String> {
         m.mount_card(&std::fs::read(path).map_err(|e| e.to_string())?)?;
     } else if std::env::var_os("GCX_BLANK_CARD").is_some() {
         m.mount_card(&vec![0xff; 512 * 1024])?;
+    } else if std::env::var_os("GCX_FORMATTED_CARD").is_some() {
+        m.mount_card(&aruangcx::formatted_card(512 * 1024, false)?)?;
+    }
+    if let Some(path) = std::env::var_os("GCX_CARD_B_IN") {
+        m.mount_card_in(
+            aruangcx::Slot::B,
+            &std::fs::read(path).map_err(|e| e.to_string())?,
+        )?;
+    } else if std::env::var_os("GCX_FORMATTED_CARD_B").is_some() {
+        m.mount_card_in(
+            aruangcx::Slot::B,
+            &aruangcx::formatted_card(512 * 1024, false)?,
+        )?;
+    }
+    if let Some(path) = std::env::var_os("GCX_SD_IN") {
+        m.mount_sd(&std::fs::read(path).map_err(|e| e.to_string())?)?;
+    }
+    if let Some(path) = std::env::var_os("GCX_WII_SAVES_IN") {
+        m.load_wii_saves(&std::fs::read(path).map_err(|e| e.to_string())?)?;
     }
     m.profile_fallbacks(std::env::var_os("GCX_FALLBACKS").is_some());
     if let Ok(scale) = std::env::var("GCX_SCALE") {
@@ -25,8 +96,8 @@ fn main() -> Result<(), String> {
             scale
                 .parse::<u32>()
                 .ok()
-                .filter(|s| (1..=4).contains(s))
-                .ok_or("GCX_SCALE must be 1 through 4")?,
+                .filter(|s| (1..=8).contains(s))
+                .ok_or("GCX_SCALE must be 1 through 8")?,
         );
     }
     if let Ok(spec) = std::env::var("GCX_FILTERS") {
@@ -209,6 +280,12 @@ fn main() -> Result<(), String> {
             );
         }
         let result = m.run_frame();
+        if m.ipl_handoff()
+            && let Some(game) = ipl_game.take()
+        {
+            m.finish_ipl(game);
+            println!("IPL handoff after field {i}");
+        }
         for s in m.take_audio() {
             if let Some(file) = &mut pcm {
                 std::io::Write::write_all(file, &s.to_le_bytes()).map_err(|e| e.to_string())?;
@@ -240,6 +317,26 @@ fn main() -> Result<(), String> {
     }
     if let Some(file) = &mut pcm {
         std::io::Write::flush(file).map_err(|e| e.to_string())?;
+    }
+    if let Some(root) = &saves {
+        flush_saves(&m, root)?;
+    }
+    for key in ["GCX_SD_OUT", "GCX_CARD_B_OUT", "GCX_WII_SAVES_OUT"] {
+        if let Some(path) = std::env::var_os(key) {
+            use std::io::Write;
+            let saves;
+            let bytes = match key {
+                "GCX_SD_OUT" => m.sd_card().ok_or("SD slot empty")?,
+                "GCX_CARD_B_OUT" => m.card_in(aruangcx::Slot::B).ok_or("Slot B empty")?,
+                _ => {
+                    saves = m.wii_saves().ok_or("Expected Wii mode")?;
+                    &saves
+                }
+            };
+            std::fs::File::create_new(path)
+                .and_then(|mut f| f.write_all(bytes))
+                .map_err(|e| e.to_string())?;
+        }
     }
     if let Some(path) = std::env::var_os("GCX_CARD_OUT") {
         use std::io::Write;
@@ -310,5 +407,69 @@ fn main() -> Result<(), String> {
         "PCM peak={audio_peak} nonzero={nonzero} full_scale={full_scale} {:?}",
         m.take_profile()
     );
+    Ok(())
+}
+
+// Persistence is explicit and owned by the probe. No guest-provided name
+// enters the host filesystem. Use a separate directory for each active run.
+fn open_saves(m: &mut GameCube, root: &std::path::Path) -> Result<(), String> {
+    use std::fs;
+    fs::create_dir_all(root).map_err(|e| e.to_string())?;
+    let read = |name: &str| -> Result<Option<Vec<u8>>, String> {
+        let path = root.join(name);
+        match fs::metadata(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.to_string()),
+            Ok(info) if info.len() > 64 << 20 => Err(format!("Oversized {name}")),
+            _ => fs::read(path).map(Some).map_err(|e| e.to_string()),
+        }
+    };
+    if m.is_wii() {
+        if let Some(data) = read("wii.gcx")? {
+            m.load_wii_saves(&data)?;
+        }
+        if let Some(data) = read("sd.raw")? {
+            m.mount_sd(&data)?;
+        }
+    } else {
+        let japanese = m.ram()[3] == b'J';
+        for (slot, file) in [
+            (aruangcx::Slot::A, "slot-a.raw"),
+            (aruangcx::Slot::B, "slot-b.raw"),
+        ] {
+            let image = match read(file)? {
+                Some(image) => image,
+                None => aruangcx::formatted_card(512 << 10, japanese)?,
+            };
+            m.mount_card_in(slot, &image)?;
+        }
+    }
+    Ok(())
+}
+fn flush_saves(m: &GameCube, root: &std::path::Path) -> Result<(), String> {
+    use std::{fs, io::Write};
+    let write = |name: &str, bytes: &[u8]| -> std::io::Result<()> {
+        let path = root.join(name);
+        if fs::read(&path).is_ok_and(|v| v == bytes) {
+            return Ok(());
+        }
+        let tmp = root.join(format!("{name}.{}.tmp", std::process::id()));
+        let mut f = fs::File::create_new(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        drop(f);
+        fs::rename(tmp, path)
+    };
+    let archive = m.wii_saves();
+    for (name, data) in [
+        ("slot-a.raw", m.memory_card()),
+        ("slot-b.raw", m.card_in(aruangcx::Slot::B)),
+        ("wii.gcx", archive.as_deref()),
+        ("sd.raw", m.sd_card()),
+    ] {
+        if let Some(bytes) = data {
+            write(name, bytes).map_err(|e| format!("Cannot save {name}: {e}"))?
+        }
+    }
     Ok(())
 }

@@ -1,7 +1,13 @@
-//! Slot A flash protocol. Only the machine's private image can be changed.
+//! Slot A and B flash protocol. Only the machine's private image can be changed.
 //! Command lengths and address fields follow YAGCD 10.7.
 use crate::GameCube;
 use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Slot {
+    A,
+    B,
+}
 
 pub(crate) const MIN: usize = 512 * 1024;
 pub(crate) const MAX: usize = 16 * 1024 * 1024;
@@ -21,26 +27,40 @@ impl GameCube {
     /// Insert a copy of a raw 4 to 128 Mbit flash image in Slot A.
     /// Hosts own persistence. Save states include the inserted card.
     pub fn mount_card(&mut self, image: &[u8]) -> Result<(), String> {
+        self.mount_card_in(Slot::A, image)
+    }
+    pub fn mount_card_in(&mut self, slot: Slot, image: &[u8]) -> Result<(), String> {
         if !valid_size(image.len()) {
             return Err("Expected a raw 4/8/16/32/64/128 Mbit card".into());
         }
-        if self.memory_card().is_some() {
-            return Err("Slot A is occupied".into());
+        if self.card_in(slot).is_some() {
+            return Err(format!("Slot {slot:?} is occupied"));
         }
-        self.state.bus.change_card(Some(Card {
-            image: image.to_vec(),
-            header: [0; 5],
-            count: 0,
-            interrupts: false,
-        }));
+        self.state.bus.change_card(
+            slot,
+            Some(Card {
+                image: image.to_vec(),
+                header: [0; 5],
+                count: 0,
+                interrupts: false,
+            }),
+        );
         Ok(())
     }
     pub fn memory_card(&self) -> Option<&[u8]> {
-        self.state.bus.card.as_ref().map(|c| c.image.as_slice())
+        self.card_in(Slot::A)
+    }
+    pub fn card_in(&self, slot: Slot) -> Option<&[u8]> {
+        self.state.bus.cards[slot as usize]
+            .as_ref()
+            .map(|c| c.image.as_slice())
     }
     pub fn eject_card(&mut self) -> Option<Vec<u8>> {
-        let card = self.state.bus.card.take()?;
-        self.state.bus.change_card(None);
+        self.eject_card_in(Slot::A)
+    }
+    pub fn eject_card_in(&mut self, slot: Slot) -> Option<Vec<u8>> {
+        let card = self.state.bus.cards[slot as usize].take()?;
+        self.state.bus.change_card(slot, None);
         Some(card.image)
     }
 }

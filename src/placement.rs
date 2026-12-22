@@ -43,6 +43,15 @@ pub(crate) fn detect() -> usize {
         )
     }
 }
+/// Let a worker run beside a game without slowing it down. Pinning it to other
+/// cores as well took time from the graphics driver.
+#[cfg(feature = "host-gpu")]
+pub(crate) fn stay_behind() {
+    // SAFETY: affects the calling thread only.
+    unsafe {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    }
+}
 pub(crate) struct Guard(usize, std::marker::PhantomData<*mut ()>);
 fn current() -> usize {
     // SAFETY: stack storage has the API's exact GROUP_AFFINITY layout.

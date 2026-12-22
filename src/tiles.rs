@@ -1,13 +1,32 @@
 // A worker only sees compact projected edges, never emulated memory.
 // One queue preserves the guest's triangle order across work segments.
-use super::TILES;
+use super::{HEAD, TILES};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 type Lists = Vec<Vec<u32>>;
 type Edges = [u32; 9];
 const CHUNK: usize = 512;
+enum After {
+    Nothing,
+    /// Append the lists to this header and hand it to the submission.
+    Pack(Vec<u32>, SyncSender<Vec<u32>>),
+    Discard,
+}
 struct Work {
     edges: Vec<Edges>,
-    index: Option<Vec<u32>>,
+    after: After,
+}
+/// The finished index of a batch, possibly still in the making.
+pub(super) enum Packed {
+    Ready(Vec<u32>),
+    Pending(Receiver<Vec<u32>>),
+}
+impl Packed {
+    pub fn wait(self) -> Vec<u32> {
+        match self {
+            Self::Ready(index) => index,
+            Self::Pending(rx) => rx.recv().expect("GX tile worker"),
+        }
+    }
 }
 struct Worker {
     tx: SyncSender<Work>,
@@ -65,10 +84,10 @@ fn bin(lists: &mut Lists, tri: Edges) {
         }
     }
 }
-// The first TILES+1 words are offsets followed by the eight clear/skip/read
-// words supplied by the dispatcher. Preserve primitive order per tile.
+// The first TILES+1 words are offsets followed by the clear and scale words
+// supplied by the dispatcher. Preserve primitive order per tile.
 fn pack(lists: &mut Lists, index: &mut Vec<u32>) {
-    debug_assert_eq!(index.len(), TILES + 9);
+    debug_assert_eq!(index.len(), HEAD);
     for (i, tile) in lists.iter_mut().enumerate() {
         index[i] = index.len() as u32;
         if !tile.is_empty() {
@@ -91,13 +110,16 @@ impl Tiles {
                     for tri in work.edges.drain(..) {
                         bin(&mut lists, tri)
                     }
-                    if let Some(index) = &mut work.index {
-                        if index.is_empty() {
+                    match std::mem::replace(&mut work.after, After::Nothing) {
+                        After::Nothing => {}
+                        After::Pack(mut index, to) => {
+                            pack(&mut lists, &mut index);
+                            let _ = to.send(index);
+                        }
+                        After::Discard => {
                             for tile in &mut lists {
                                 tile.clear()
                             }
-                        } else {
-                            pack(&mut lists, index);
                         }
                     }
                     if done.send(work).is_err() {
@@ -116,62 +138,49 @@ impl Tiles {
     }
     #[inline]
     pub fn push(&mut self, tri: &[u32], pos: usize) {
-        let e = [
-            tri[0], tri[1], tri[7], tri[8], tri[14], tri[15], tri[21], tri[22], pos as u32,
-        ];
+        // The upper halves are for the enhanced picture.
+        let [a, b, c, d, e, f] = [0, 1, 7, 8, 14, 15].map(|i| tri[i] & 0xffff);
+        let e = [a, b, c, d, e, f, tri[21], tri[22], pos as u32];
         self.edges.push(e);
         if self.edges.len() == CHUNK && self.worker.is_some() {
-            self.send(None);
+            self.send(After::Nothing);
         }
     }
-    fn send(&mut self, index: Option<Vec<u32>>) {
+    fn send(&mut self, after: After) {
         let worker = self.worker.as_ref().unwrap();
         let edges = worker
             .rx
             .try_recv()
-            .map(|w| {
-                debug_assert!(w.index.is_none());
-                w.edges
-            })
+            .map(|w| w.edges)
             .unwrap_or_else(|_| Vec::with_capacity(CHUNK));
         let work = Work {
             edges: std::mem::replace(&mut self.edges, edges),
-            index,
+            after,
         };
         worker.tx.send(work).expect("GX tile worker");
         self.sent = true;
     }
-    // Begin before uploading the scene. The caller only needs to wait
-    // when it is ready to upload the finished index.
-    pub fn begin_pack(&mut self, index: &mut Vec<u32>) {
+    /// Finish the batch. Only the submission has to wait for the lists.
+    pub fn pack(&mut self, mut index: Vec<u32>) -> Packed {
         if self.sent {
-            self.send(Some(std::mem::take(index)));
+            let (tx, rx) = mpsc::sync_channel(1);
+            self.send(After::Pack(index, tx));
+            self.sent = false;
+            Packed::Pending(rx)
         } else {
             for e in self.edges.drain(..) {
                 bin(&mut self.local, e)
             }
-            pack(&mut self.local, index);
-        }
-    }
-    pub fn finish_pack(&mut self, index: &mut Vec<u32>) {
-        if self.sent {
-            let worker = self.worker.as_ref().unwrap();
-            loop {
-                let work = worker.rx.recv().expect("GX tile worker");
-                if let Some(packed) = work.index {
-                    *index = packed;
-                    self.sent = false;
-                    break;
-                }
-            }
+            pack(&mut self.local, &mut index);
+            Packed::Ready(index)
         }
     }
     pub fn clear(&mut self) {
         self.edges.clear();
         if self.sent {
             // Discard a partial batch without submitting any references.
-            self.send(Some(Vec::new()));
-            self.finish_pack(&mut Vec::new());
+            self.send(After::Discard);
+            self.sent = false;
         }
     }
 }
@@ -185,7 +194,6 @@ mod tests {
         let mut tiles = Tiles::new();
         let mut tri = [0; 24];
         tri[22] = 8 | (8 << 16);
-        let mut index = Vec::new();
         for n in [CHUNK + 1, 1, CHUNK * 2, CHUNK - 1, 0] {
             for i in 0..CHUNK + 17 {
                 tiles.push(&tri, i + 99);
@@ -194,18 +202,11 @@ mod tests {
             for i in 0..n {
                 tiles.push(&tri, i + 1)
             }
-            index.clear();
-            index.resize(TILES + 9, 123);
-            tiles.begin_pack(&mut index);
-            tiles.finish_pack(&mut index);
-            assert_eq!(index[0] as usize, TILES + 9);
-            assert!(
-                index[1..=TILES]
-                    .iter()
-                    .all(|&x| x as usize == TILES + 9 + n)
-            );
-            assert_eq!(&index[TILES + 1..TILES + 9], &[123; 8]);
-            assert!(index[TILES + 9..].iter().copied().eq(1..=n as u32));
+            let index = tiles.pack(vec![123; HEAD]).wait();
+            assert_eq!(index[0] as usize, HEAD);
+            assert!(index[1..=TILES].iter().all(|&x| x as usize == HEAD + n));
+            assert_eq!(&index[TILES + 1..HEAD], &[123; HEAD - TILES - 1]);
+            assert!(index[HEAD..].iter().copied().eq(1..=n as u32));
         }
     }
 }
