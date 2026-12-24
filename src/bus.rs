@@ -744,7 +744,13 @@ impl Bus {
         }
     }
     // Stop at the first tick that could expose a sample, DMA or DSP reply.
-    #[cfg(all(feature = "dynarec", target_arch = "x86_64"))]
+    #[cfg(all(
+        feature = "dynarec",
+        any(
+            target_arch = "x86_64",
+            all(target_os = "macos", target_arch = "aarch64")
+        )
+    ))]
     pub fn poll_limit(&self) -> u64 {
         if self.mixer.pending_poll() || self.dsp_lle.as_ref().is_some_and(|d| d.active()) {
             return self.cycles;

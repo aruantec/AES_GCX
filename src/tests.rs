@@ -2198,3 +2198,186 @@ fn wii_ipc_file_and_sd_roundtrip() {
         &0x1234abcdu32.to_be_bytes()
     );
 }
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn apple_poll_respects_deadlines_and_wakes_on_changed_memory() {
+    let code = [0x800d0010, 0x28000000, 0x4182fff8, 0x48000000];
+    let mut fast = machine(&code);
+    let mut reference = machine(&code);
+    reference.profile_fallbacks(true);
+    for n in [255, 257, 1024, 17] {
+        fast.run_cycles(n).unwrap();
+        reference.run_cycles(n).unwrap();
+        assert_eq!(fast.cpu().pc, reference.cpu().pc);
+        assert_eq!(fast.cpu().gpr, reference.cpu().gpr);
+        assert_eq!(fast.cpu().cr, reference.cpu().cr);
+        assert_eq!(fast.state.bus.cycles, reference.state.bus.cycles);
+    }
+    assert!(fast.take_profile().idle_cycles > 1200);
+    fast.state.bus.put(16, 1);
+    fast.run_cycles(10).unwrap();
+    assert_eq!(fast.cpu().pc, 0x8000310c);
+    assert_eq!(fast.cpu().gpr[0], 1);
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn apple_poll_excludes_devices_counted_loops_and_changing_bases() {
+    for (load, branch, base) in [
+        (0x800d0000, 0x4182fff8, 0xcc003000),
+        (0x800d0000, 0x4200fff8, 0),
+        (0x81ad0000, 0x4182fff8, 0),
+    ] {
+        let mut m = machine(&[load, 0x28000000, branch]);
+        m.state.cpu.gpr[13] = base;
+        assert!(!poll_iteration(
+            &mut m.state.cpu,
+            &mut m.state.bus,
+            0x80003100,
+            load
+        ));
+    }
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn apple_machine(words: &[u32], wii: bool) -> GameCube {
+    let mut m = GameCube::new();
+    if wii {
+        m.state.bus.enable_wii();
+    }
+    // Wii reserves 0x3100 for system configuration.
+    m.state.cpu.pc = 0x80004000;
+    for (i, &word) in words.iter().enumerate() {
+        m.state.bus.put(0x4000 + i * 4, word);
+    }
+    m
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn apple_integer_slice_matches_interpreter_on_both_consoles() {
+    // Includes load/store with update, a counted loop, LR and CTR,
+    // a rotate, register comparison and a fallthrough into an idle branch.
+    let words = [
+        0x38600100, 0x38800050, 0x7c8903a6, 0x38a0ffff, 0x94a30004, 0x80c30000, 0x54c7083c,
+        0x7ce83b78, 0x7ca54214, 0x4200ffec, 0x7c054040, 0x48000009, 0x48000000, 0x7d2802a6,
+        0x4e800020,
+    ];
+    for wii in [false, true] {
+        let mut fast = apple_machine(&words, wii);
+        let mut slow = apple_machine(&words, wii);
+        slow.profile_fallbacks(true);
+        for n in [1, 2, 7, 17, 112, 256, 88, 100] {
+            fast.run_cycles(n).unwrap();
+            slow.run_cycles(n).unwrap();
+            let (a, b) = (fast.cpu(), slow.cpu());
+            assert_eq!(
+                (a.pc, a.lr, a.ctr, a.cr, a.gpr),
+                (b.pc, b.lr, b.ctr, b.cr, b.gpr)
+            );
+            assert_eq!(&fast.ram()[..1024], &slow.ram()[..1024]);
+        }
+        assert_eq!(fast.cpu().pc, 0x80004030);
+    }
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn apple_poll_stops_at_decrementer_and_handles_wii_mem2() {
+    let code = [0x800d0010, 0x28000000, 0x4182fff8, 0x48000000];
+    let mut m = apple_machine(&code, true);
+    m.state.cpu.gpr[13] = 0x90000000;
+    m.state.cpu.dec_at = 9;
+    m.state.cpu.msr |= 0x8000;
+    m.state.bus.put(0x900, 0x48000000);
+    m.run_cycles(108).unwrap();
+    assert_eq!(m.cpu().pc, 0x80004000);
+    assert!(m.take_profile().idle_cycles >= 99);
+    m.run_cycles(1).unwrap();
+    assert_eq!(m.cpu().pc, 0x900);
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn aes_ipl_only_skips_unchanged_ticks() {
+    let code = [
+        0x7c8c42a6, 0x7c992050, 0x7c04b040, 0x41c100e8, 0x7ca4d816, 0x54be7c7e, 0x7c1e1840,
+        0x4182ffe4,
+    ];
+    let mut m = machine(&[]);
+    let pc = 0xc1601824u32;
+    for (i, w) in code.into_iter().enumerate() {
+        m.state.bus.put(0x1601824 + i * 4, w);
+    }
+    let cpu = &mut m.state.cpu;
+    cpu.pc = pc;
+    cpu.gpr[22] = 161999999;
+    cpu.gpr[27] = 0x31b5d43b;
+    assert_eq!(cpu.ipl_wait(&m.state.bus.ram, 0, 256), 248);
+    assert_eq!(cpu.ipl_wait(&m.state.bus.ram, 8099900, 8100156), 0);
+    m.state.bus.put(0x1601824, 0x60000000);
+    assert_eq!(cpu.ipl_wait(&m.state.bus.ram, 0, 256), 0);
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn apple_fast_path_matches_scalar_paired_and_indexed_execution() {
+    // All operations must retire inside one slice, including paired loads
+    // and stores, comparisons, updates and scalar lane preservation.
+    let mut bus = Bus::new();
+    let mut fast = Cpu::new();
+    let mut slow = Cpu::new();
+    let mut words = vec![
+        0xc0230000, 0xc8430008, 0xe0630000, 0xe0838004, 0x10a3202a, 0xecC1082a, 0xfce01090,
+        0xf0a30020, 0xd0c30028, 0xd8e30030, 0x1d030003, 0x3508ffff, 0x690900ff, 0x5109811e,
+        0x7d2a0734,
+    ];
+    for xo in [23u32, 87, 279, 343, 535, 151] {
+        words.push((31 << 26) | (12 << 21) | (3 << 16) | (4 << 11) | (xo << 1));
+    }
+    let mut ram = vec![0u8; 1024];
+    for (i, &word) in words.iter().enumerate() {
+        bus.put(i * 4, word);
+    }
+    for (i, v) in [1.5f32, -2.25, 4.0, 5.0].iter().enumerate() {
+        bus.put(512 + i * 4, v.to_bits());
+    }
+    ram.copy_from_slice(&bus.ram[..1024]);
+    for c in [&mut fast, &mut slow] {
+        c.gpr[3] = 512;
+        c.gpr[4] = 4;
+    }
+    assert_eq!(
+        fast.fast_slice::<false>(&mut ram, words.len() as u64, [None; 2]),
+        words.len() as u64
+    );
+    for w in words {
+        assert!(slow.execute(w, &mut bus));
+    }
+    assert_eq!(
+        (fast.pc, fast.gpr, fast.fpr, fast.cr, fast.xer, fast.fpscr),
+        (slow.pc, slow.gpr, slow.fpr, slow.cr, slow.xer, slow.fpscr)
+    );
+    assert_eq!(ram, &bus.ram[..1024]);
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn apple_fast_path_stops_before_devices_or_unavailable_fp() {
+    for (w, base, msr, hid2) in [
+        (0xc0230000u32, 0, 0, u32::MAX),
+        (0xe0230000, 0, 0x2000, 0),
+        (0xd0230000, 0xcc008000, 0x2000, u32::MAX),
+        (0x7c23042e, 0, 0, u32::MAX),
+    ] {
+        let mut c = Cpu::new();
+        c.msr = msr;
+        c.spr[920] = hid2;
+        c.gpr[3] = base;
+        let mut ram = [0u8; 32];
+        ram[..4].copy_from_slice(&w.to_be_bytes());
+        assert_eq!(c.fast_slice::<false>(&mut ram, 1, [None; 2]), 0);
+        assert_eq!(c.pc, 0);
+    }
+}

@@ -342,7 +342,13 @@ impl Mixer {
             self.command.push(0)
         }
     }
-    #[cfg(all(feature = "dynarec", target_arch = "x86_64"))]
+    #[cfg(all(
+        feature = "dynarec",
+        any(
+            target_arch = "x86_64",
+            all(target_os = "macos", target_arch = "aarch64")
+        )
+    ))]
     pub fn pending_poll(&self) -> bool {
         self.command.len() == 3 && self.rendering()
     }

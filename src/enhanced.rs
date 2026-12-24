@@ -10,6 +10,9 @@ use std::{
 };
 use wgpu::*;
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[path = "metal_cache.rs"]
+mod metal_cache;
 const COLOR: TextureFormat = TextureFormat::Bgra8Unorm;
 const DEPTH: TextureFormat = TextureFormat::Depth32Float;
 
@@ -372,8 +375,17 @@ impl Shared {
                 crate::placement::stay_behind();
                 behind = true;
             }
-            let result =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.compile(draw))).ok();
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                {
+                    metal_cache::compile(self, draw)
+                }
+                #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+                {
+                    self.compile(draw)
+                }
+            }))
+            .ok();
             state = self.state.lock().unwrap();
             state.busy -= usize::from(special);
             state.all.insert(draw, Some(result));
@@ -381,6 +393,8 @@ impl Shared {
     }
 }
 pub(super) struct Pipelines {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    game_id: u32,
     shared: Arc<Shared>,
     bindings: BindGroupLayout,
     ready: HashMap<Draw, RenderPipeline>,
@@ -397,6 +411,8 @@ impl Drop for Pipelines {
             state.closed = true;
         }
         self.shared.wake.notify_all();
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let _ = metal_cache::save(self);
     }
 }
 impl Pipelines {
@@ -436,7 +452,11 @@ impl Pipelines {
             })
         })
     }
-    pub fn new(device: &Device, shapes: Known) -> Self {
+    pub fn new(
+        device: &Device,
+        shapes: Known,
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))] cache: (u32, &mut shape::Shapes),
+    ) -> Self {
         let source = format!("{SHADER}{}", include_str!("general.wgsl"));
         let module = device.create_shader_module(ShaderModuleDescriptor {
             label: Some("GX enhanced draw"),
@@ -505,7 +525,14 @@ impl Pipelines {
             immediate_size: 0,
         });
         let mut state = State::default();
-        for key in Self::essential().chain(Self::common()).chain(Self::rare()) {
+        for key in Self::essential() {
+            if state.all.insert(key.into(), None).is_none() {
+                state.queue.push_back(key.into());
+            }
+        }
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let _ = metal_cache::restore(cache.0, cache.1, &mut state);
+        for key in Self::common().chain(Self::rare()) {
             if state.all.insert(key.into(), None).is_none() {
                 state.queue.push_back(key.into());
             }
@@ -529,6 +556,8 @@ impl Pipelines {
                 .spawn(move || shared.work());
         }
         Self {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            game_id: cache.0,
             shared,
             bindings,
             ready: HashMap::new(),
@@ -597,7 +626,10 @@ impl Pipelines {
         }
         let drawn = *drawn;
         let mut state = self.shared.state.lock().unwrap();
-        if before < Self::NOTICEABLE && state.all.len() < Self::MOST {
+        if before < Self::NOTICEABLE
+            && state.all.len() < Self::MOST
+            && !state.all.contains_key(&draw)
+        {
             let long = shape::is_long(&self.shared.shapes.lock().unwrap()[draw.shape as usize - 1]);
             state.all.insert(draw, None);
             state.wanted.push(Wanted {

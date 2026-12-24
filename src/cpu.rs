@@ -47,6 +47,9 @@ pub struct Cpu {
     /// Physical start of the native block that called gather_run.
     #[serde(skip)]
     pub(crate) gather_block: u32,
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[serde(skip)]
+    pub(crate) trace: Trace,
 }
 pub(crate) fn mask(w: u32) -> u32 {
     let l = w >> 6 & 31;
@@ -82,6 +85,8 @@ impl Cpu {
             native_until: 0,
             gather_stores: 0,
             gather_block: 0,
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            trace: Trace::default(),
             dec_at: 1 << 32,
         }
     }
@@ -708,5 +713,692 @@ impl Cpu {
             self.field(1, self.fpscr >> 28)
         }
         true
+    }
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+impl Cpu {
+    // Keep both lanes together. Round only after the fused operation, as
+    // in float(). Uncommon operations and CR updates use the full handler.
+    #[inline(always)]
+    fn pair_arithmetic(&mut self, w: u32, d: usize, a: usize, b: usize) -> bool {
+        let x = (w >> 1) & 1023;
+        let p = self.fpr[a].map(f64::from_bits);
+        let q = self.fpr[b].map(f64::from_bits);
+        let r = self.fpr[(w >> 6 & 31) as usize].map(f64::from_bits);
+        if matches!(x, 528 | 560 | 592 | 624) {
+            self.fpr[d] = [
+                p[(x >> 6 & 1) as usize].to_bits(),
+                q[(x >> 5 & 1) as usize].to_bits(),
+            ];
+            return true;
+        }
+        let lanes = [0, 1];
+        let v = match x & 31 {
+            20 => lanes.map(|i| p[i] - q[i]),
+            21 => lanes.map(|i| p[i] + q[i]),
+            25 => lanes.map(|i| p[i] * r[i]),
+            28 => lanes.map(|i| p[i].mul_add(r[i], -q[i])),
+            29 => lanes.map(|i| p[i].mul_add(r[i], q[i])),
+            30 => lanes.map(|i| -p[i].mul_add(r[i], -q[i])),
+            31 => lanes.map(|i| -p[i].mul_add(r[i], q[i])),
+            12 | 13 => lanes.map(|i| p[i] * r[(x & 1) as usize]),
+            14 | 15 => lanes.map(|i| p[i].mul_add(r[(x & 1) as usize], q[i])),
+            _ => return false,
+        };
+        self.fpr[d] = v.map(|n| (n as f32 as f64).to_bits());
+        true
+    }
+    // Stay in a compact interpreter for common arithmetic and RAM transfers. No device,
+    // interrupt, timebase or MSR access is allowed inside this slice.
+    // Fetch every instruction from current RAM, including after stores.
+    pub(crate) fn fast_slice<const BOOT: bool>(
+        &mut self,
+        ram: &mut [u8],
+        budget: u64,
+        stops: [Option<u32>; 2],
+    ) -> u64 {
+        let mut pc = self.pc;
+        let mut n = 0;
+        while n < budget {
+            if BOOT && stops.contains(&Some(pc)) {
+                break;
+            }
+            let p = (pc & 0x3fff_ffff) as usize;
+            if p + 4 > ram.len() || pc >> 30 == 1 || pc & 3 != 0 {
+                break;
+            }
+            let w = u32::from_be_bytes(ram[p..p + 4].try_into().unwrap());
+            let op = w >> 26;
+            let d = (w >> 21 & 31) as usize;
+            let a = (w >> 16 & 31) as usize;
+            let b = (w >> 11 & 31) as usize;
+            let ra = self.gpr[a];
+            let base = if a == 0 { 0 } else { ra };
+            let imm = w as i16 as i32 as u32;
+            let next = pc.wrapping_add(4);
+            let mut dest = next;
+            if !BOOT
+                && w == 0x810f0018
+                && self.trace.enabled
+                && self.trace.hits[0] >= 256
+                && budget - n >= 14
+                && self.tree_root(ram, p)
+            {
+                n += 14;
+                pc = pc.wrapping_add(0x5c);
+                continue;
+            }
+            match op {
+                7 => self.gpr[d] = ra.wrapping_mul(imm),
+                8 => self.gpr[d] = self.sum(!ra, imm, true),
+                12 | 13 => {
+                    let v = self.sum(ra, imm, false);
+                    self.gpr[d] = v;
+                    if op == 13 {
+                        self.compare(0, v, 0, true);
+                    }
+                }
+                10 | 11 => self.compare(
+                    w >> 23 & 7,
+                    ra,
+                    if op == 11 { imm } else { w & 65535 },
+                    op == 11,
+                ),
+                14 => self.gpr[d] = base.wrapping_add(imm),
+                15 => self.gpr[d] = base.wrapping_add(imm << 16),
+                16 | 18 => {
+                    // Let the dispatcher recognize short polling loops.
+                    if w == 0x48000000
+                        || op == 16
+                            && (w as u16 == 0xfff8
+                                || (!BOOT && w & 0xffff8003 == 0x42008000 && self.ctr >= 16))
+                    {
+                        break;
+                    }
+                    if op == 18 || self.test_branch(d, a) {
+                        let disp = if op == 16 {
+                            imm & !3
+                        } else {
+                            ((w << 6) as i32 >> 6) as u32 & !3
+                        };
+                        dest = if w & 2 != 0 {
+                            disp
+                        } else {
+                            pc.wrapping_add(disp)
+                        };
+                    }
+                    if w & 1 != 0 {
+                        self.lr = next;
+                    }
+                }
+                19 if matches!(w >> 1 & 1023, 16 | 528) => {
+                    let target = if w & 1024 == 0 { self.lr } else { self.ctr };
+                    if self.test_branch(d, a) {
+                        dest = target & !3;
+                    }
+                    if w & 1 != 0 {
+                        self.lr = next;
+                    }
+                }
+                20 | 21 | 23 => {
+                    let m = mask(w);
+                    let v = self.gpr[d].rotate_left(if op == 23 { self.gpr[b] } else { b as u32 })
+                        & m
+                        | if op == 20 { ra & !m } else { 0 };
+                    self.gpr[a] = v;
+                    if w & 1 != 0 {
+                        self.compare(0, v, 0, true);
+                    }
+                }
+                24..=29 => {
+                    let k = (w & 65535) << ((op & 1) * 16);
+                    let v = match op {
+                        24 | 25 => self.gpr[d] | k,
+                        26 | 27 => self.gpr[d] ^ k,
+                        _ => self.gpr[d] & k,
+                    };
+                    self.gpr[a] = v;
+                    if op >= 28 {
+                        self.compare(0, v, 0, true);
+                    }
+                }
+                31 => match w >> 1 & 1023 {
+                    0 | 32 => self.compare(w >> 23 & 7, ra, self.gpr[b], w & 64 == 0),
+                    8 => {
+                        let v = self.sum(!ra, self.gpr[b], true);
+                        self.gpr[d] = v;
+                        if w & 1 != 0 {
+                            self.compare(0, v, 0, true);
+                        }
+                    }
+                    266 if w & 1 == 0 => self.gpr[d] = ra.wrapping_add(self.gpr[b]),
+
+                    40 if w & 1 == 0 => self.gpr[d] = self.gpr[b].wrapping_sub(ra),
+                    24 | 26 | 28 | 444 | 536 | 824 | 922 | 954 => {
+                        let rs = self.gpr[d];
+                        let v = match w >> 1 & 1023 {
+                            24 => rs.checked_shl(self.gpr[b] & 63).unwrap_or(0),
+                            26 => rs.leading_zeros(),
+                            28 => rs & self.gpr[b],
+                            444 => rs | self.gpr[b],
+                            536 => rs.checked_shr(self.gpr[b] & 63).unwrap_or(0),
+                            824 => {
+                                self.carry(rs >> 31 != 0 && rs & !(u32::MAX << b) != 0);
+                                ((rs as i32) >> b) as u32
+                            }
+                            922 => rs as i16 as u32,
+                            _ => rs as i8 as u32,
+                        };
+                        self.gpr[a] = v;
+                        if w & 1 != 0 {
+                            self.compare(0, v, 0, true);
+                        }
+                    }
+                    23 | 87 | 151 | 279 | 343 | 407 | 535 => {
+                        let addr = base.wrapping_add(self.gpr[b]);
+                        let at = (addr & 0x3fff_ffff) as usize;
+                        if at + 4 > ram.len() || addr >> 30 == 1 {
+                            break;
+                        }
+                        match w >> 1 & 1023 {
+                            23 => {
+                                self.gpr[d] =
+                                    u32::from_be_bytes(ram[at..at + 4].try_into().unwrap())
+                            }
+                            87 => self.gpr[d] = ram[at] as u32,
+                            151 => ram[at..at + 4].copy_from_slice(&self.gpr[d].to_be_bytes()),
+                            279 => {
+                                self.gpr[d] =
+                                    u16::from_be_bytes(ram[at..at + 2].try_into().unwrap()) as u32
+                            }
+                            407 => {
+                                ram[at..at + 2].copy_from_slice(&(self.gpr[d] as u16).to_be_bytes())
+                            }
+                            343 => {
+                                self.gpr[d] =
+                                    i16::from_be_bytes(ram[at..at + 2].try_into().unwrap()) as u32
+                            }
+                            _ if self.msr & 0x2000 != 0 => {
+                                let v = f32::from_be_bytes(ram[at..at + 4].try_into().unwrap());
+                                self.fpr[d] = [(v as f64).to_bits(); 2];
+                            }
+                            _ => break,
+                        }
+                    }
+                    339 if b == 0 && a == 8 => self.gpr[d] = self.lr,
+                    467 if b == 0 && a == 8 => self.lr = self.gpr[d],
+                    467 if b == 0 && a == 9 => self.ctr = self.gpr[d],
+                    _ => break,
+                },
+                56 | 57 | 60 | 61
+                    if !BOOT && self.msr & 0x2000 != 0 && self.facilities_enabled(w) =>
+                {
+                    let load = op < 60;
+                    let gqr = self.spr[912 + (w >> 12 & 7) as usize] >> if load { 16 } else { 0 };
+
+                    let addr = base.wrapping_add_signed((w << 20) as i32 >> 20);
+                    let at = (addr & 0x3fff_ffff) as usize;
+                    if at + 8 > ram.len() || addr >> 30 == 1 {
+                        break;
+                    }
+                    let single = w & 0x8000 != 0;
+                    if gqr & 7 >= 4 {
+                        let ty = gqr & 7;
+                        let exponent = (gqr << 18) as i32 >> 26;
+                        let scale = f64::from_bits(
+                            ((1023 + if load { -exponent } else { exponent }) as u64) << 52,
+                        );
+                        for lane in 0..if single { 1 } else { 2 } {
+                            let i = at + lane * (1 + (ty & 1) as usize);
+                            if load {
+                                let val = match ty {
+                                    4 => ram[i] as f64,
+                                    6 => ram[i] as i8 as f64,
+                                    5 => u16::from_be_bytes([ram[i], ram[i + 1]]) as f64,
+                                    _ => i16::from_be_bytes([ram[i], ram[i + 1]]) as f64,
+                                };
+                                self.fpr[d][lane] = (val * scale).to_bits();
+                            } else {
+                                let val = f64::from_bits(self.fpr[d][lane]) * scale;
+                                match ty {
+                                    4 => ram[i] = val as u8,
+                                    6 => ram[i] = val as i8 as u8,
+                                    5 => ram[i..i + 2].copy_from_slice(&(val as u16).to_be_bytes()),
+                                    _ => ram[i..i + 2].copy_from_slice(&(val as i16).to_be_bytes()),
+                                }
+                            }
+                        }
+                        if load && single {
+                            self.fpr[d][1] = 1f64.to_bits();
+                        }
+                    } else if load {
+                        let read = |i: usize| {
+                            (f32::from_be_bytes(ram[i..i + 4].try_into().unwrap()) as f64).to_bits()
+                        };
+                        self.fpr[d] =
+                            [read(at), if single { 1f64.to_bits() } else { read(at + 4) }];
+                    } else {
+                        let bytes = self.fpr[d].map(|v| (f64::from_bits(v) as f32).to_be_bytes());
+                        ram[at..at + 4].copy_from_slice(&bytes[0]);
+                        if !single {
+                            ram[at + 4..at + 8].copy_from_slice(&bytes[1]);
+                        }
+                    }
+                    if op & 1 != 0 {
+                        self.gpr[a] = addr;
+                    }
+                }
+                48..=55 if !BOOT && self.msr & 0x2000 != 0 => {
+                    let addr = base.wrapping_add(imm);
+                    let at = (addr & 0x3fff_ffff) as usize;
+                    if at + 8 > ram.len() || addr >> 30 == 1 {
+                        break;
+                    }
+                    match op & !1 {
+                        48 => {
+                            let v = f32::from_be_bytes(ram[at..at + 4].try_into().unwrap());
+                            self.fpr[d] = [(v as f64).to_bits(); 2];
+                        }
+                        50 => {
+                            self.fpr[d][0] = u64::from_be_bytes(ram[at..at + 8].try_into().unwrap())
+                        }
+                        52 => ram[at..at + 4].copy_from_slice(
+                            &(f64::from_bits(self.fpr[d][0]) as f32).to_be_bytes(),
+                        ),
+                        _ => ram[at..at + 8].copy_from_slice(&self.fpr[d][0].to_be_bytes()),
+                    }
+                    if op & 1 != 0 {
+                        self.gpr[a] = addr;
+                    }
+                }
+                59 | 63 if !BOOT && self.msr & 0x2000 != 0 && !Self::illegal_fp(w) => {
+                    if !self.float(w) {
+                        break;
+                    }
+                }
+                4 if !BOOT
+                    && self.msr & 0x2000 != 0
+                    && self.facilities_enabled(w)
+                    && !Self::illegal_fp(w)
+                    && w >> 1 & 1023 != 1014
+                    && !matches!(w >> 1 & 63, 6 | 7 | 38 | 39) =>
+                {
+                    if w & 1 != 0 || !self.pair_arithmetic(w, d, a, b) {
+                        if !self.float(w) {
+                            break;
+                        }
+                    }
+                }
+                32..=45 => {
+                    if op == 32 || op == 34 {
+                        if p + 12 <= ram.len()
+                            && ram[p + 10..p + 12] == [255, 248]
+                            && ram[p + 8] >> 2 == 16
+                        {
+                            break;
+                        }
+                    }
+                    let addr = base.wrapping_add(imm);
+                    let at = (addr & 0x3fff_ffff) as usize;
+                    if at + 4 > ram.len() || addr >> 30 == 1 {
+                        break;
+                    }
+                    match op & !1 {
+                        32 => self.gpr[d] = u32::from_be_bytes(ram[at..at + 4].try_into().unwrap()),
+                        34 => self.gpr[d] = ram[at] as u32,
+                        36 => ram[at..at + 4].copy_from_slice(&self.gpr[d].to_be_bytes()),
+                        38 => ram[at] = self.gpr[d] as u8,
+                        40 => {
+                            self.gpr[d] =
+                                u16::from_be_bytes(ram[at..at + 2].try_into().unwrap()) as u32
+                        }
+                        42 => {
+                            self.gpr[d] =
+                                i16::from_be_bytes(ram[at..at + 2].try_into().unwrap()) as u32
+                        }
+                        _ => ram[at..at + 2].copy_from_slice(&(self.gpr[d] as u16).to_be_bytes()),
+                    }
+                    if op & 1 != 0 {
+                        self.gpr[a] = addr;
+                    }
+                }
+                _ => break,
+            }
+            n += 1;
+            pc = dest;
+            if !BOOT && op == 16 && dest < next && budget - n >= 13 && self.trace.enabled {
+                let (done, out) = self.trace_branch(ram, dest, budget - n, w);
+                n += done;
+                pc = out;
+            }
+        }
+        self.pc = pc;
+        n
+    }
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+impl Cpu {
+    // The built-in IPL polls the time base until the next 60 Hz tick.
+    // Only collapse whole iterations whose comparisons stay invariant.
+    // Leave the last iteration to update all registers and CR normally.
+    pub(crate) fn ipl_wait(&self, ram: &[u8], now: u64, end: u64) -> u64 {
+        const LOOP: [u32; 8] = [
+            0x7c8c42a6, 0x7c992050, 0x7c04b040, 0x41c100e8, 0x7ca4d816, 0x54be7c7e, 0x7c1e1840,
+            0x4182ffe4,
+        ];
+        if self.pc != 0xc1601824
+            || end - now < 16
+            || self.gpr[27] != 0x31b5d43b
+            || LOOP
+                .iter()
+                .enumerate()
+                .any(|(i, w)| ram[0x1601824 + i * 4..0x1601828 + i * 4] != w.to_be_bytes())
+        {
+            return 0;
+        }
+        let elapsed =
+            |cycle| (self.tb_base.wrapping_add(cycle / 12) as u32).wrapping_sub(self.gpr[25]);
+        let first = elapsed(now);
+        let last = elapsed(end - 1);
+        let tick = |t: u32| (u64::from(t) * u64::from(self.gpr[27]) >> 49) as u32;
+        if last >= first
+            && last <= self.gpr[22]
+            && tick(first) == self.gpr[3]
+            && tick(last) == self.gpr[3]
+        {
+            ((end - now) / 8 - 1) * 8
+        } else {
+            0
+        }
+    }
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[derive(Default)]
+pub(crate) struct Trace {
+    pub enabled: bool,
+    hits: [u16; 2],
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+impl Cpu {
+    // Fuse the index calculation before a hot tree walk. All input
+    // addresses must be ordinary RAM before committing any registers.
+    #[inline(never)]
+    fn tree_root(&mut self, ram: &[u8], p: usize) -> bool {
+        const CODE: [u32; 14] = [
+            0x810f0018, 0x8068000c, 0x8088002c, 0x7e272430, 0x7e652430, 0x80080034, 0x7ca60030,
+            0x7e452430, 0x80080030, 0x7ca00030, 0x7cc00378, 0x7ce00378, 0x5405103a, 0x48000028,
+        ];
+        if p + 56 > ram.len()
+            || !CODE
+                .iter()
+                .zip(ram[p..].chunks_exact(4))
+                .all(|(w, b)| w.to_be_bytes() == b)
+        {
+            return false;
+        }
+        let load = |a: u32| -> Option<u32> {
+            if a >> 30 == 1 {
+                return None;
+            }
+            let i = (a & 0x3fff_ffff) as usize;
+            Some(u32::from_be_bytes(ram.get(i..i + 4)?.try_into().ok()?))
+        };
+        let g = &mut self.gpr;
+        let Some(root) = load(g[15].wrapping_add(24)) else {
+            return false;
+        };
+        let [Some(base), Some(shift), Some(y), Some(z)] =
+            [12, 44, 48, 52].map(|off| load(root.wrapping_add(off)))
+        else {
+            return false;
+        };
+        let [a, b, c] = [17, 18, 19].map(|i| g[i].checked_shr(shift & 63).unwrap_or(0));
+        g[8] = root;
+        g[3] = base;
+        g[4] = shift;
+        g[7] = a;
+        g[6] = c.checked_shl(z & 63).unwrap_or(0);
+        g[0] = a | g[6] | b.checked_shl(y & 63).unwrap_or(0);
+        g[5] = g[0] << 2;
+        true
+    }
+
+    #[inline(never)]
+    fn trace_branch(&mut self, ram: &mut [u8], start: u32, budget: u64, branch: u32) -> (u64, u32) {
+        let p = (start & 0x3fffffff) as usize;
+        let addr = |a: u32| (a & 0x3fffffff) as usize;
+        let valid = |a: u32| a >> 30 != 1 && addr(a) + 4 <= ram.len();
+        if !valid(start) || p + 52 > ram.len() {
+            return (0, start);
+        }
+        let word =
+            |offset: usize| u32::from_be_bytes(ram[p + offset..p + offset + 4].try_into().unwrap());
+        let mut n = 0;
+        if branch == 0x4080ffd0 {
+            if self.trace.hits[0] < 256 {
+                self.trace.hits[0] += 1;
+                return (0, start);
+            }
+            // Three variable shifts interleaved into the index of a child pointer.
+            let shifts = [word(8), word(12), word(16)];
+            let src = shifts.map(|w| (w >> 21 & 31) as usize);
+            if src.iter().any(|&r| r <= 6)
+                || word(0) != 0x7c602a14
+                || word(4) != 0x3884ffff
+                || shifts.map(|w| w & !0x03e00000) != [0x7c062430, 0x7c052430, 0x7c002430]
+                || word(20) != 0x54000fbc
+                || word(24) != 0x50a0177a
+                || word(28) != 0x50c007fe
+                || word(32) != 0x5405103a
+                || word(36) != 0x7c601b78
+                || word(40) != 0x7ca3282e
+                || word(44) != 0x2c050000
+                || word(48) != branch
+            {
+                return (0, start);
+            }
+            while budget - n >= 13 {
+                let base = self.gpr[0].wrapping_add(self.gpr[5]);
+                let count = self.gpr[4].wrapping_sub(1);
+                let [x, z, y] = src.map(|r| self.gpr[r].checked_shr(count & 63).unwrap_or(0));
+                let at = base.wrapping_add(((x & 1) << 2) | ((y & 1) << 3) | ((z & 1) << 4));
+                if !valid(at) {
+                    break;
+                }
+                let i = addr(at);
+                let v = u32::from_be_bytes(ram[i..i + 4].try_into().unwrap());
+                self.gpr[0] = base;
+                self.gpr[3] = base;
+                self.gpr[4] = count;
+                self.gpr[5] = v;
+                self.gpr[6] = x;
+                self.compare(0, v, 0, true);
+                n += 13;
+                if (v as i32) < 0 {
+                    // Compute distances to the leaf boundaries. Bail out
+                    // before a store aliasing the instruction stream.
+                    const LEAF: [u32; 13] = [
+                        0x54a0007e, 0x7e030214, 0x38000001, 0x7c032030, 0x38a3ffff, 0x7e202838,
+                        0x7c001850, 0x900108b4, 0x7e402838, 0x7c801850, 0x7e602838, 0x7c001850,
+                        0x7c007000,
+                    ];
+                    let out = self.gpr[1].wrapping_add(0x8b4);
+                    let j = addr(out);
+                    if budget - n >= 13
+                        && p + 104 <= ram.len()
+                        && valid(out)
+                        && (j + 4 <= p || j >= p + 104)
+                        && LEAF
+                            .iter()
+                            .zip(ram[p + 52..].chunks_exact(4))
+                            .all(|(w, b)| w.to_be_bytes() == b)
+                    {
+                        let size = 1u32.checked_shl(count & 63).unwrap_or(0);
+                        let mask = size.wrapping_sub(1);
+                        let [a, b, c] = [17, 18, 19].map(|r| size.wrapping_sub(self.gpr[r] & mask));
+                        self.gpr[16] = base.wrapping_add(v & 0x7fffffff);
+                        self.gpr[3] = size;
+                        self.gpr[5] = mask;
+                        self.gpr[4] = b;
+                        self.gpr[0] = c;
+                        ram[j..j + 4].copy_from_slice(&a.to_be_bytes());
+                        self.compare(0, c, self.gpr[14], true);
+                        return (n + 13, start + 104);
+                    }
+                    return (n, start + 52);
+                }
+            }
+        } else if branch & 0xffff8003 == 0x40828000 {
+            let span = -(branch as i16 as i32) as usize;
+            if span < 48 || p + span + 4 > ram.len() {
+                return (0, start);
+            }
+            if self.trace.hits[1] < 256 {
+                self.trace.hits[1] += 1;
+                return (0, start);
+            }
+            // A halfword stream with a previously-seen bit test. Only follow
+            // the taken path. Yield to normal dispatch for new entries.
+            let ptr = (word(4) >> 16 & 31) as usize;
+            if ptr < 6
+                || word(0) != 0x38600001
+                || word(4) & !0x1f0000 != 0xa0800000
+                || word(8) != 0x548006fe
+                || word(12) != 0x7c650030
+                || word(16) != 0x7c802e70
+                || word(20) != 0x5404103a
+                || word(24) >> 16 != 0x3861
+                || word(28) != 0x7c63202e
+                || word(32) != 0x7c602839
+                || word(36) != 0x40820000 | ((span - 44) as u32)
+                || word(span - 8) != 0xa4000002 | (ptr as u32) << 16
+                || word(span - 4) != 0x28000000
+                || word(span) != branch
+            {
+                return (0, start);
+            }
+            let table = self.gpr[1].wrapping_add_signed(word(24) as i16 as i32);
+            while budget - n >= 13 {
+                let a = self.gpr[ptr];
+                if !valid(a) {
+                    break;
+                }
+                let i = addr(a);
+                let index = u16::from_be_bytes([ram[i], ram[i + 1]]) as u32;
+                let offset = (index >> 5) * 4;
+                let at = table.wrapping_add(offset);
+                if !valid(at) {
+                    break;
+                }
+                let j = addr(at);
+                let bits = u32::from_be_bytes(ram[j..j + 4].try_into().unwrap());
+                let mask = 1u32 << (index & 31);
+                if mask & bits == 0 {
+                    break;
+                }
+                let next = u16::from_be_bytes([ram[i + 2], ram[i + 3]]) as u32;
+                self.gpr[ptr] = a.wrapping_add(2);
+                self.gpr[0] = next;
+                self.gpr[3] = bits;
+                self.gpr[4] = offset;
+                self.gpr[5] = mask;
+                self.carry(false);
+                self.compare(0, next, 0, false);
+                n += 13;
+                if next == 0 {
+                    return (n, start + span as u32 + 4);
+                }
+            }
+        }
+        (n, start)
+    }
+}
+
+#[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn hot_loops_respect_deadlines_and_revalidate_code() {
+    let mut ram = vec![0u8; 1024];
+    let words: [u32; 13] = [
+        0x7c602a14, 0x3884ffff, 0x7e262430, 0x7e652430, 0x7e402430, 0x54000fbc, 0x50a0177a,
+        0x50c007fe, 0x5405103a, 0x7c601b78, 0x7ca3282e, 0x2c050000, 0x4080ffd0,
+    ];
+    for (i, w) in words.iter().enumerate() {
+        ram[4 * i..4 * i + 4].copy_from_slice(&w.to_be_bytes());
+    }
+    for budget in 0..55 {
+        let mut a = Cpu::new();
+        let mut b = Cpu::new();
+        for cpu in [&mut a, &mut b] {
+            cpu.gpr[0] = 512;
+            cpu.gpr[4] = 3;
+            cpu.gpr[17] = 3;
+            cpu.gpr[18] = 5;
+            cpu.gpr[19] = 6;
+        }
+        b.trace.enabled = true;
+        b.trace.hits[0] = 256;
+        assert_eq!(
+            a.fast_slice::<false>(&mut ram, budget, [None; 2]),
+            b.fast_slice::<false>(&mut ram, budget, [None; 2])
+        );
+        assert_eq!((a.pc, a.gpr, a.cr, a.xer), (b.pc, b.gpr, b.cr, b.xer));
+    }
+    let mut b = Cpu::new();
+    b.trace.hits[0] = 256;
+    b.gpr[0] = 512;
+    assert_eq!(b.trace_branch(&mut ram, 0, 13, words[12]), (13, 0));
+    ram[0] ^= 1;
+    assert_eq!(b.trace_branch(&mut ram, 0, 13, words[12]), (0, 0));
+}
+
+#[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn bitmap_trace_exits_on_unseen_and_last_entries() {
+    let code: [u32; 13] = [
+        0x38600001, 0xa0900000, 0x548006fe, 0x7c650030, 0x7c802e70, 0x5404103a, 0x38610000,
+        0x7c63202e, 0x7c602839, 0x40820004, 0xa4100002, 0x28000000, 0x4082ffd0,
+    ];
+    let mut ram = vec![0u8; 1024];
+    for (i, w) in code.iter().enumerate() {
+        ram[4 * i..4 * i + 4].copy_from_slice(&w.to_be_bytes());
+    }
+    ram[256..262].copy_from_slice(&[0, 1, 0, 33, 0, 0]);
+    for bits in [0u8, 2] {
+        ram[519] = bits;
+        let mut a = Cpu::new();
+        let mut b = Cpu::new();
+        for cpu in [&mut a, &mut b] {
+            cpu.gpr[1] = 512;
+            cpu.gpr[16] = 258;
+            cpu.xer = CA;
+        }
+        b.trace.hits[1] = 256;
+        let (n, pc) = b.trace_branch(&mut ram, 0, 13, code[12]);
+        assert_eq!(n, if bits == 0 { 0 } else { 13 });
+        assert_eq!(a.fast_slice::<false>(&mut ram, n, [None; 2]), n);
+        assert_eq!((a.pc, a.gpr, a.cr, a.xer), (pc, b.gpr, b.cr, b.xer));
+    }
+}
+
+#[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn paired_fast_path_matches_full_float() {
+    let mut cpu = Cpu::new();
+    cpu.fpr[1] = [(-0.25f64).to_bits(), (3.125f64).to_bits()];
+    cpu.fpr[2] = [0.0f64.to_bits(), (-23.5f64).to_bits()];
+    cpu.fpr[3] = [1.1f64.to_bits(), (-0.0f64).to_bits()];
+    for x in 0..1024 {
+        let w = 4 << 26 | 1 << 16 | 2 << 11 | x << 1;
+        let original = cpu.fpr[0];
+        if cpu.pair_arithmetic(w, 0, 1, 2) {
+            let v = cpu.fpr[0];
+            cpu.fpr[0] = original;
+            assert!(cpu.float(w));
+            assert_eq!(cpu.fpr[0], v, "{w:08x}");
+        }
     }
 }

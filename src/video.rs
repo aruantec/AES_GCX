@@ -106,6 +106,9 @@ pub(crate) fn convert(p: u32) -> [u32; 2] {
 }
 #[derive(Default)]
 pub(crate) struct Presentation {
+    /// The boot machine shares its renderer with the prepared game.
+    #[cfg(all(feature = "host-gpu", target_os = "macos", target_arch = "aarch64"))]
+    pub(crate) cache_game: Option<u32>,
     scale: u32,
     options: crate::PresentOpts,
     previous: Vec<u32>,
@@ -230,6 +233,10 @@ impl GameCube {
     pub fn set_gpu_device(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
         self.set_renderer_gpu(false);
         let mut engine = crate::raster::Engine::create(device, queue, self.is_wii());
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            engine.game_id = self.display.cache_game.unwrap_or(self.identity);
+        }
         engine.set_scale(self.scale());
         self.state.bus.gx.engine = Some(engine);
         self.display.direct = Some(crate::gpu::Direct::new(device, queue));
@@ -318,6 +325,10 @@ impl GameCube {
         #[cfg(feature = "host-gpu")]
         if let Some(worker) = &mut self.display.gpu {
             if let Ok(mut engine) = worker.raster.try_recv() {
+                #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                {
+                    engine.game_id = self.display.cache_game.unwrap_or(self.identity);
+                }
                 engine.set_scale(self.display.scale.max(1));
                 self.state.bus.gx.engine = Some(engine)
             }

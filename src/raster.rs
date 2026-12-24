@@ -149,6 +149,8 @@ struct Draw {
 }
 
 pub struct Engine {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub(crate) game_id: u32,
     // Dropped first, so that no batch outlives the engine.
     submit: Submitter,
     gpu: Arc<Gpu>,
@@ -364,6 +366,8 @@ impl Engine {
             ],
         });
         Self {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            game_id: 0,
             xf: if std::env::var_os("GCX_GPU_XF").as_deref() == Some(std::ffi::OsStr::new("1")) {
                 Some(xf::Transform::new(device, &scene, false))
             } else {
@@ -1295,7 +1299,14 @@ impl Engine {
             // Pipelines compile on their own threads and fit every scale. No
             // guest state crosses threads and no frame waits for them.
             let shapes = shape::Shapes::default();
-            let pipelines = enhanced::Pipelines::new(&self.device, shapes.known.clone());
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            let mut shapes = shapes;
+            let pipelines = enhanced::Pipelines::new(
+                &self.device,
+                shapes.known.clone(),
+                #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                (self.game_id, &mut shapes),
+            );
             self.shapes = Some(shapes);
             let progress = pipelines.progress();
             self.enhanced = Some((Arc::new(Mutex::new(pipelines)), progress));

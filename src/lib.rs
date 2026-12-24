@@ -1,4 +1,6 @@
 //! Standalone GameCube emulation for AES.
+#[cfg(all(feature = "dynarec", target_os = "macos", target_arch = "aarch64"))]
+mod apple_jit;
 mod ax;
 mod blank_card;
 pub use blank_card::formatted_card;
@@ -120,6 +122,10 @@ pub struct Profile {
     pub xf_triangles: u64,
     pub bus_stores: u64,
     pub dispatches: u64,
+    #[cfg(all(feature = "dynarec", target_os = "macos", target_arch = "aarch64"))]
+    pub tier_cycles: [u64; 3],
+    #[cfg(all(feature = "dynarec", target_os = "macos", target_arch = "aarch64"))]
+    pub disk_hits: u64,
     pub native_instructions: u64,
     pub interpreted: u64,
     pub idle_cycles: u64,
@@ -143,6 +149,8 @@ pub struct GameCube {
     op_counts: Option<Box<[u64; 1088]>>,
     #[cfg(all(feature = "dynarec", target_arch = "x86_64"))]
     cache: native::Cache,
+    #[cfg(all(feature = "dynarec", target_os = "macos", target_arch = "aarch64"))]
+    apple: apple_jit::Cache,
 }
 impl Default for GameCube {
     fn default() -> Self {
@@ -168,6 +176,8 @@ impl GameCube {
             op_counts: None,
             #[cfg(all(feature = "dynarec", target_arch = "x86_64"))]
             cache: native::Cache::new(),
+            #[cfg(all(feature = "dynarec", target_os = "macos", target_arch = "aarch64"))]
+            apple: apple_jit::Cache::new(),
         }
     }
     pub fn set_dynarec(&mut self, enabled: bool) -> bool {
@@ -176,7 +186,18 @@ impl GameCube {
             self.cache.enabled = enabled;
             enabled
         }
-        #[cfg(not(all(feature = "dynarec", target_arch = "x86_64")))]
+        #[cfg(all(feature = "dynarec", target_os = "macos", target_arch = "aarch64"))]
+        {
+            self.apple.enabled = enabled && std::env::var_os("GCX_NO_TIERS").is_none();
+            self.apple.enabled
+        }
+        #[cfg(not(all(
+            feature = "dynarec",
+            any(
+                target_arch = "x86_64",
+                all(target_os = "macos", target_arch = "aarch64")
+            )
+        )))]
         {
             let _ = enabled;
             false
@@ -187,6 +208,10 @@ impl GameCube {
     }
     pub fn refresh_rate(&self) -> f64 {
         self.state.bus.clock() as f64 / self.state.bus.field_cycles() as f64
+    }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub fn display_copies(&self) -> Option<u64> {
+        Some(self.state.bus.gx.copies)
     }
     pub fn frame_count(&self) -> u64 {
         self.state.frames
@@ -214,6 +239,16 @@ impl GameCube {
     pub fn fallback_counts(&self) -> Option<&[u64]> {
         self.op_counts.as_deref().map(|bins| bins.as_slice())
     }
+    /// Read live counters without resetting GPU wait times used by auto scaling.
+    #[cfg(all(feature = "dynarec", target_os = "macos", target_arch = "aarch64"))]
+    pub fn tier_counters(&self) -> Option<(bool, [u64; 3], u64)> {
+        Some((
+            self.apple.enabled,
+            self.profile.tier_cycles,
+            self.profile.interpreted,
+        ))
+    }
+
     pub fn take_profile(&mut self) -> Profile {
         if let Some(bins) = &mut self.op_counts {
             bins.fill(0);
@@ -265,6 +300,16 @@ impl GameCube {
             .ok_or("Cycle counter overflow")?;
         let field = bus.field_cycles();
         let step = field / bus.lines();
+        #[cfg(all(feature = "dynarec", target_os = "macos", target_arch = "aarch64"))]
+        {
+            self.apple.drain(&mut self.profile);
+            cpu.trace.enabled = self.apple.enabled && bus.ipl.is_none();
+        }
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let aes_ipl = bus
+            .ipl
+            .as_ref()
+            .is_some_and(|rom| rom.starts_with(b"AES GCX\0"));
         while bus.cycles < end {
             if bus.cycles >= *next_line {
                 bus.scan(bus.cycles % field / step);
@@ -273,7 +318,17 @@ impl GameCube {
             let tick = (bus.cycles | 255) + 1;
             bus.deadline = end.min(*next_line).min(tick);
             #[cfg(all(feature = "dynarec", target_arch = "x86_64"))]
-            if self.cache.enabled {
+            let extend = self.cache.enabled;
+            #[cfg(all(feature = "dynarec", target_os = "macos", target_arch = "aarch64"))]
+            let extend = self.apple.enabled && self.op_counts.is_none() && bus.ipl.is_none();
+            #[cfg(all(
+                feature = "dynarec",
+                any(
+                    target_arch = "x86_64",
+                    all(target_os = "macos", target_arch = "aarch64")
+                )
+            ))]
+            if extend {
                 // Only skip service ticks with no externally visible event.
                 // Writes to device registers shorten the current deadline.
                 let last_tick = end.min(*next_line) & !255;
@@ -294,6 +349,36 @@ impl GameCube {
                 } else {
                     stop
                 };
+                #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                if self.op_counts.is_none()
+                    && (aes_ipl || bus.apploader_entry.is_none() && bus.handoff_pc.is_none())
+                    && bus.apploader_close.is_none()
+                    && !(cpu.msr & 0x8000 != 0 && bus.irq)
+                    && until > bus.cycles
+                {
+                    let n = if aes_ipl {
+                        cpu.fast_slice::<true>(
+                            &mut bus.ram,
+                            until - bus.cycles,
+                            [bus.handoff_pc, bus.apploader_entry],
+                        )
+                    } else {
+                        cpu.fast_slice::<false>(&mut bus.ram, until - bus.cycles, [None; 2])
+                    };
+                    bus.cycles += n;
+                    self.profile.interpreted += n;
+                    if aes_ipl
+                        && bus.handoff_pc != Some(cpu.pc)
+                        && bus.apploader_entry != Some(cpu.pc)
+                    {
+                        let skip = cpu.ipl_wait(&bus.ram, bus.cycles, until);
+                        self.profile.idle_cycles += skip;
+                        bus.cycles += skip;
+                    }
+                    if bus.cycles == until {
+                        continue 'dispatch;
+                    }
+                }
                 // Native blocks cannot change interrupt enables, the decrementer
                 // or any device. Recheck deadlines only at the first side exit.
                 #[allow(clippy::never_loop)]
@@ -418,6 +503,41 @@ impl GameCube {
                         u32::from_be_bytes(bus.ram[p..p + 4].try_into().unwrap()),
                     );
                 };
+                #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                if matches!(w >> 26, 32 | 34 | 40 | 42)
+                    && until - bus.cycles >= 6
+                    && self.op_counts.is_none()
+                    && poll_iteration(cpu, bus, pc, w)
+                {
+                    bus.cycles += 3;
+                    self.profile.interpreted += 3;
+                    if cpu.pc == pc {
+                        let idle = (until - bus.cycles) / 3 * 3;
+                        bus.cycles += idle;
+                        self.profile.idle_cycles += idle;
+                    }
+                    continue 'dispatch;
+                }
+                #[cfg(all(feature = "dynarec", target_os = "macos", target_arch = "aarch64"))]
+                if w & 0xffff8003 == 0x42008000
+                    && self.apple.enabled
+                    && self.op_counts.is_none()
+                    && bus.ipl.is_none()
+                    && cpu.ctr >= 2
+                {
+                    let n = self.apple.run(
+                        cpu,
+                        &bus.ram,
+                        w,
+                        until - bus.cycles,
+                        self.identity,
+                        &mut self.profile,
+                    );
+                    if n != 0 {
+                        bus.cycles += n;
+                        continue 'dispatch;
+                    }
+                }
                 if w == 0x48000000 {
                     self.profile.idle_cycles += until - bus.cycles;
                     bus.cycles = until;
@@ -554,4 +674,44 @@ impl GameCube {
             b.gx.packet_progress()
         )
     }
+}
+
+// The Gekko and Broadway SDKs spin on a RAM flag until an interrupt.
+// Run one complete load/compare/branch, then only repeat it virtually if
+// all inputs are invariant up to the next service or interrupt deadline.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn poll_iteration(cpu: &mut Cpu, bus: &mut Bus, pc: u32, load: u32) -> bool {
+    let p = (pc & 0x3fff_ffff) as usize;
+    if p + 12 > RAM
+        || pc >> 30 == 1
+        || bus.apploader_entry.is_some()
+        || bus.apploader_close.is_some()
+        || bus.handoff_pc.is_some()
+    {
+        return false;
+    }
+    let branch = u32::from_be_bytes(bus.ram[p + 8..p + 12].try_into().unwrap());
+    // Relative bc -8, without link or a counter update.
+    if branch >> 26 != 16 || branch as u16 != 0xfff8 || branch & (4 << 21) == 0 {
+        return false;
+    }
+    let cmp = u32::from_be_bytes(bus.ram[p + 4..p + 8].try_into().unwrap());
+    if !matches!(cmp >> 26, 10 | 11) {
+        return false;
+    }
+    let ra = (load >> 16 & 31) as usize;
+    if ra != 0 && ra == (load >> 21 & 31) as usize {
+        return false;
+    }
+    let base = if ra == 0 { 0 } else { cpu.gpr[ra] };
+    let addr = base.wrapping_add_signed(load as i16 as i32);
+    if ((addr & 0x3fff_ffff) as usize + 4 > RAM || addr >> 30 == 1)
+        && bus.mem2_offset(addr, 4).is_none()
+    {
+        return false;
+    }
+    cpu.execute(load, bus);
+    cpu.execute(cmp, bus);
+    cpu.execute(branch, bus);
+    true
 }

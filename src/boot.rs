@@ -172,6 +172,10 @@ impl GameCube {
             .as_ref()
             .ok_or("IPL startup requires a disc")?;
         let mut boot = Self::new();
+        #[cfg(all(feature = "host-gpu", target_os = "macos", target_arch = "aarch64"))]
+        {
+            boot.display.cache_game = Some(self.identity);
+        }
         boot.state.bus.disc = Some(disc.try_clone().map_err(|e| e.to_string())?);
         boot.state.bus.pal = self.state.bus.pal;
         boot.state.bus.ipl = Some(image.into_boxed_slice());
