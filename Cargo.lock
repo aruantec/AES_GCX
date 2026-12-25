@@ -37,10 +37,13 @@ dependencies = [
  "bytemuck",
  "crc32fast",
  "dynasmrt",
+ "flate2",
+ "libloading",
  "png",
  "pollster",
  "serde",
  "wgpu",
+ "windows",
  "windows-sys",
 ]
 

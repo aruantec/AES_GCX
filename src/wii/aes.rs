@@ -125,12 +125,12 @@ fn inverse_mix_columns(state: &mut [u8; 16]) {
     }
 }
 
-pub(super) struct Aes128 {
+pub(crate) struct Aes128 {
     rounds: [[u8; 16]; 11],
 }
 
 impl Aes128 {
-    pub(super) fn new(key: &[u8; 16]) -> Self {
+    pub(crate) fn new(key: &[u8; 16]) -> Self {
         let mut words = [[0u8; 4]; 44];
         for (i, word) in words[..4].iter_mut().enumerate() {
             word.copy_from_slice(&key[4 * i..4 * i + 4]);
@@ -198,7 +198,7 @@ impl Aes128 {
 }
 
 /// In-place CBC decryption. The data length must be a multiple of 16.
-pub(super) fn cbc_decrypt(key: &Aes128, iv: &[u8; 16], data: &mut [u8]) {
+pub(crate) fn cbc_decrypt(key: &Aes128, iv: &[u8; 16], data: &mut [u8]) {
     debug_assert!(data.len().is_multiple_of(16));
     #[cfg(target_arch = "x86_64")]
     if is_x86_feature_detected!("aes") {
@@ -262,7 +262,7 @@ fn cbc_decrypt_reference(key: &Aes128, iv: &[u8; 16], data: &mut [u8]) {
 
 /// In-place CBC encryption, used to build the synthetic encrypted test images.
 #[cfg(test)]
-pub(super) fn cbc_encrypt(key: &Aes128, iv: &[u8; 16], data: &mut [u8]) {
+pub(crate) fn cbc_encrypt(key: &Aes128, iv: &[u8; 16], data: &mut [u8]) {
     debug_assert!(data.len().is_multiple_of(16));
     let mut previous = *iv;
     for block in data.chunks_exact_mut(16) {

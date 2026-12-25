@@ -1,4 +1,36 @@
 use crate::bus::Bus;
+
+// The Wii U user address space has no GameCube device aliases. Keep
+// address translation outside the common PowerPC instruction decoder.
+pub(crate) trait CpuBus {
+    fn cycles(&self) -> u64;
+    fn read(&mut self, addr: u32, n: usize) -> u32;
+    fn write(&mut self, addr: u32, n: usize, v: u32);
+    fn zero(&mut self, addr: u32);
+    fn write_pair(&mut self, addr: u32, hi: u32, lo: u32);
+    fn locked_dma(&mut self, upper: u32, lower: u32);
+}
+
+impl CpuBus for Bus {
+    fn cycles(&self) -> u64 {
+        self.cycles
+    }
+    fn read(&mut self, a: u32, n: usize) -> u32 {
+        Bus::read(self, a, n)
+    }
+    fn write(&mut self, a: u32, n: usize, v: u32) {
+        Bus::write(self, a, n, v)
+    }
+    fn zero(&mut self, a: u32) {
+        Bus::zero(self, a)
+    }
+    fn write_pair(&mut self, a: u32, h: u32, l: u32) {
+        Bus::write_pair(self, a, h, l)
+    }
+    fn locked_dma(&mut self, a: u32, b: u32) {
+        Bus::locked_dma(self, a, b)
+    }
+}
 use serde::{Deserialize, Serialize};
 const CA: u32 = 1 << 29;
 const LSQE: u32 = 1 << 31;
@@ -47,7 +79,33 @@ pub struct Cpu {
     /// Physical start of the native block that called gather_run.
     #[serde(skip)]
     pub(crate) gather_block: u32,
+    /// State of native Wii U code.
+    #[cfg(all(feature = "dynarec", target_arch = "x86_64"))]
+    #[serde(skip)]
+    pub(crate) native: Native,
 }
+/// The condition fields and carry of native Wii U code in a form that is cheap to
+/// use there, and what this code needs to know.
+#[cfg(all(feature = "dynarec", target_arch = "x86_64"))]
+#[repr(C)]
+#[derive(Default)]
+pub(crate) struct Native {
+    /// Four bits each. The last one is the class of a comparison in FPSCR.
+    pub cr: [u8; 9],
+    pub ca: u8,
+    pub so: u8,
+    /// Argument of the way out.
+    pub arg: u32,
+    /// Cycles that were not used.
+    pub left: i64,
+    /// Time when none are left.
+    pub end: u64,
+    /// Entry points by instruction address.
+    pub table: usize,
+    pub spr: usize,
+}
+#[cfg(all(feature = "dynarec", target_arch = "x86_64"))]
+pub(crate) const RESERVED: usize = std::mem::offset_of!(Cpu, reserved);
 pub(crate) fn mask(w: u32) -> u32 {
     let l = w >> 6 & 31;
     let r = w >> 1 & 31;
@@ -56,6 +114,10 @@ pub(crate) fn mask(w: u32) -> u32 {
     if l <= r { a & b } else { a | b }
 }
 impl Cpu {
+    /// Another thread or core may change what was reserved.
+    pub(crate) fn release(&mut self) {
+        self.reserved = None;
+    }
     pub(crate) fn new() -> Self {
         let mut spr = vec![0; 1024];
         spr[287] = 0x00083214;
@@ -82,6 +144,8 @@ impl Cpu {
             native_until: 0,
             gather_stores: 0,
             gather_block: 0,
+            #[cfg(all(feature = "dynarec", target_arch = "x86_64"))]
+            native: Native::default(),
             dec_at: 1 << 32,
         }
     }
@@ -216,7 +280,7 @@ impl Cpu {
     }
 
     // Return false for unsupported instructions. The caller retains the faulting PC.
-    pub(crate) fn execute(&mut self, w: u32, bus: &mut Bus) -> bool {
+    pub(crate) fn execute(&mut self, w: u32, bus: &mut impl CpuBus) -> bool {
         // An illegal instruction takes priority over FP unavailable, with
         // SRR0 pointing at the rejected operation and SRR1 recording why.
         if !self.facilities_enabled(w) || Self::illegal_fp(w) {
@@ -345,9 +409,9 @@ impl Cpu {
                         self.field(bf, self.xer >> 28);
                         self.xer &= 0x0fffffff;
                     }
-                    339 | 371 => self.gpr[d] = self.spr_read(i, bus.cycles),
+                    339 | 371 => self.gpr[d] = self.spr_read(i, bus.cycles()),
                     467 => {
-                        self.spr_write(i, rs, bus.cycles);
+                        self.spr_write(i, rs, bus.cycles());
                         if i == 923 && rs & 3 == 2 {
                             bus.locked_dma(self.spr[922], rs);
                         }
@@ -368,6 +432,29 @@ impl Cpu {
                     }
                     54 | 86 | 246 | 278 | 306 | 370 | 470 | 566 | 598 | 854 | 982 => {}
                     1014 => bus.zero(indexed),
+                    // PowerPC string transfers (IBM Assembler Language Reference).
+                    // The leftmost byte comes first. Immediate NB=0 denotes 32,
+                    // while an indexed transfer with a zero XER count does nothing.
+                    533 | 597 | 661 | 725 => {
+                        let (start, n) = if x == 597 || x == 725 {
+                            (base, if b == 0 { 32 } else { b })
+                        } else {
+                            (indexed, (self.xer & 127) as usize)
+                        };
+                        for k in 0..n {
+                            let address = start.wrapping_add(k as u32);
+                            let reg = (d + k / 4) & 31;
+                            let shift = 24 - (k % 4) * 8;
+                            if x == 533 || x == 597 {
+                                if k % 4 == 0 {
+                                    self.gpr[reg] = 0;
+                                }
+                                self.gpr[reg] |= bus.read(address, 1) << shift;
+                            } else {
+                                bus.write(address, 1, (self.gpr[reg] >> shift) & 255);
+                            }
+                        }
+                    }
                     20 => {
                         self.gpr[d] = bus.read(indexed, 4);
                         self.reserved = Some(indexed)
@@ -507,7 +594,7 @@ impl Cpu {
         true
     }
     #[inline]
-    pub(crate) fn transfer(&mut self, op: u32, d: usize, a: usize, p: u32, bus: &mut Bus) {
+    pub(crate) fn transfer(&mut self, op: u32, d: usize, a: usize, p: u32, bus: &mut impl CpuBus) {
         let q = p.wrapping_add(4);
         match op & !1 {
             32 => self.gpr[d] = bus.read(p, 4),
@@ -532,7 +619,7 @@ impl Cpu {
     }
 
     #[inline]
-    pub(crate) fn quantized(&mut self, w: u32, mut p: u32, bus: &mut Bus) {
+    pub(crate) fn quantized(&mut self, w: u32, mut p: u32, bus: &mut impl CpuBus) {
         let indexed = w >> 26 == 4;
         let flags = w >> if indexed { 7 } else { 12 };
         let load = if indexed { w & 2 == 0 } else { w >> 26 < 60 };

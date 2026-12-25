@@ -15,7 +15,7 @@ pub(crate) fn read(offset: usize, dst: &mut [u8]) {
     }
 }
 // Five columns by seven rows. The low five bits of each row are ink.
-fn glyph(c: u8) -> [u8; 7] {
+pub(crate) fn glyph(c: u8) -> [u8; 7] {
     match c {
         b'A' => [14, 17, 17, 31, 17, 17, 17],
         b'B' => [30, 17, 17, 30, 17, 17, 30],

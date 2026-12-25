@@ -5,6 +5,9 @@
 use crate::{Bus, GameCube, RAM, storage::Storage};
 use serde::{Deserialize, Serialize};
 mod aes;
+#[cfg(test)]
+pub(crate) use aes::cbc_encrypt;
+pub(crate) use aes::{Aes128, cbc_decrypt};
 pub(crate) const MEM2: usize = 64 << 20;
 
 #[derive(Serialize, Deserialize)]
@@ -602,6 +605,7 @@ pub(crate) fn key_candidates(bytes: &[u8]) -> Vec<[u8; 16]> {
     }
     let text = String::from_utf8_lossy(bytes);
     let mut keys: Vec<[u8; 16]> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     for line in text.lines() {
         let line = line.split('#').next().unwrap_or_default();
         for token in line.split(|c: char| !c.is_ascii_alphanumeric()) {
@@ -612,7 +616,7 @@ pub(crate) fn key_candidates(bytes: &[u8]) -> Vec<[u8; 16]> {
             for (i, pair) in token.as_bytes().chunks_exact(2).enumerate() {
                 key[i] = hex_digit(pair[0]) << 4 | hex_digit(pair[1]);
             }
-            if !keys.contains(&key) {
+            if seen.insert(key) {
                 keys.push(key);
             }
         }

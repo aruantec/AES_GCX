@@ -12,6 +12,7 @@ mod mem;
 mod storage;
 mod wii;
 mod wii_disc;
+pub mod wiiu;
 pub use wii_disc::{Container as WiiContainer, WiiDisc};
 /// Number of Wii common key candidates in `source`: 16 raw bytes, or text
 /// where every standalone 32-hex-digit token outside '#' comments counts.

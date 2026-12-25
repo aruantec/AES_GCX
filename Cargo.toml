@@ -3,7 +3,7 @@ name = "aruangcx"
 version = "0.1.0"
 edition = "2024"
 license = "PolyForm-Noncommercial-1.0.0"
-description = "Standalone GameCube core for AES"
+description = "GameCube, Wii and experimental Wii U core for AES"
 
 [features]
 default = ["dynarec", "host-gpu", "dsp-worker"]
@@ -15,6 +15,7 @@ dynarec = ["dep:dynasmrt"]
 serde = { version = "1", features = ["derive", "rc"] }
 bincode = "1.3.3"
 crc32fast = "1"
+flate2 = "1"
 png = "0.18"
 wgpu = { version = "30.0.1", optional = true }
 pollster = { version = "0.4", optional = true }
@@ -25,6 +26,13 @@ dynasmrt = { version = "5.1", optional = true }
 
 [target.'cfg(all(windows, target_arch = "x86_64"))'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_System_SystemInformation", "Win32_System_Threading"] }
+
+# The video decoders of the hosts.
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = ["Win32_Media_MediaFoundation", "Win32_System_Com"] }
+
+[target.'cfg(any(windows, target_os = "linux"))'.dependencies]
+libloading = "0.8"
 
 # Allow inlining across the CPU, FIFO and geometry modules in standalone builds.
 [profile.release.package.aruangcx]
