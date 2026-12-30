@@ -33,9 +33,9 @@ impl CpuBus for Bus {
 }
 use serde::{Deserialize, Serialize};
 const CA: u32 = 1 << 29;
-const LSQE: u32 = 1 << 31;
-const PSE: u32 = 1 << 29;
-const LCE: u32 = 1 << 28;
+pub(crate) const LSQE: u32 = 1 << 31;
+pub(crate) const PSE: u32 = 1 << 29;
+pub(crate) const LCE: u32 = 1 << 28;
 const SRR1_MSR: u32 = 0x87c0_ffff;
 const ILLEGAL: u32 = 0x0008_0000;
 #[repr(C)]
@@ -55,37 +55,13 @@ pub struct Cpu {
     reserved: Option<u32>,
     pub(crate) tb_base: u64,
     pub(crate) dec_at: u64,
-    /// Bus cycles when the dispatcher entered native code; native time
-    /// base reads add the instructions retired since then.
-    #[serde(skip)]
-    pub(crate) native_entry: u64,
-    /// MEM2 for native transfers: host address of MEM2 minus that of MEM1,
-    /// and the MEM2 size (0 on a GameCube, so the MEM2 path never hits).
-    #[serde(skip)]
-    pub(crate) mem2_delta: i64,
-    #[serde(skip)]
-    pub(crate) mem2_size: u32,
-    /// Host offset of the 16 KiB locked cache for this native run.
-    #[serde(skip)]
-    pub(crate) locked_delta: i64,
-    /// Native gather-pipe stores: the bus and the cycle limit of the current
-    /// native run, and the stores executed there for the profile.
-    #[serde(skip)]
-    pub(crate) bus_ptr: usize,
-    #[serde(skip)]
-    pub(crate) native_until: u64,
-    #[serde(skip)]
-    pub(crate) gather_stores: u64,
-    /// Physical start of the native block that called gather_run.
-    #[serde(skip)]
-    pub(crate) gather_block: u32,
-    /// State of native Wii U code.
+    /// State of native code.
     #[cfg(all(feature = "dynarec", target_arch = "x86_64"))]
     #[serde(skip)]
     pub(crate) native: Native,
 }
-/// The condition fields and carry of native Wii U code in a form that is cheap to
-/// use there, and what this code needs to know.
+/// The condition fields and carry of native code in a form that is cheap to use there,
+/// and what this code needs to know.
 #[cfg(all(feature = "dynarec", target_arch = "x86_64"))]
 #[repr(C)]
 #[derive(Default)]
@@ -94,6 +70,10 @@ pub(crate) struct Native {
     pub cr: [u8; 9],
     pub ca: u8,
     pub so: u8,
+    /// GameCube and Wii: units that are enabled, `unit` in emit.rs.
+    pub unit: u8,
+    /// 0x80 if something waits until interrupts are enabled.
+    pub event: u8,
     /// Argument of the way out.
     pub arg: u32,
     /// Cycles that were not used.
@@ -103,6 +83,9 @@ pub(crate) struct Native {
     /// Entry points by instruction address.
     pub table: usize,
     pub spr: usize,
+    /// GameCube and Wii: takes a burst of the write-gather pipe, and its argument.
+    pub burst: usize,
+    pub bus: usize,
 }
 #[cfg(all(feature = "dynarec", target_arch = "x86_64"))]
 pub(crate) const RESERVED: usize = std::mem::offset_of!(Cpu, reserved);
@@ -136,14 +119,6 @@ impl Cpu {
             sr: [0; 16],
             reserved: None,
             tb_base: 0,
-            native_entry: 0,
-            mem2_delta: 0,
-            mem2_size: 0,
-            locked_delta: 0,
-            bus_ptr: 0,
-            native_until: 0,
-            gather_stores: 0,
-            gather_block: 0,
             #[cfg(all(feature = "dynarec", target_arch = "x86_64"))]
             native: Native::default(),
             dec_at: 1 << 32,

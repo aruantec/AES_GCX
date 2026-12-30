@@ -55,8 +55,8 @@ impl State {
 }
 impl GameCube {
     pub fn save_state(&mut self) -> Vec<u8> {
-        self.state.bus.gx.flush();
-        self.state.bus.settle(true);
+        self.state.bus.drain();
+        self.collect();
         let mut data = Vec::with_capacity(44 * 1024 * 1024);
         data.extend(MAGIC);
         let version = if self
@@ -140,6 +140,8 @@ impl GameCube {
             data.extend(len.to_le_bytes());
         }
         data.extend(crc32fast::hash(&data).to_le_bytes());
+        #[cfg(feature = "host-gpu")]
+        self.state.bus.gx.resume();
         data
     }
     pub fn load_state(&mut self, data: &[u8]) -> Result<(), String> {
@@ -305,6 +307,7 @@ impl GameCube {
         replacement.bus.cards = cards;
         replacement.bus.wii = wii;
         replacement.bus.gx.tlut = palette;
+        replacement.bus.align_pipe();
         for (src, v) in extra
             .as_chunks::<40>()
             .0
@@ -355,6 +358,13 @@ impl GameCube {
                 replacement.bus.gx.engine = Some(engine)
             }
         }
+        #[cfg(feature = "host-gpu")]
+        if let Some(mut painter) = self.state.bus.gx.painter.take()
+            && painter.fault.is_none()
+        {
+            painter.reset();
+            replacement.bus.gx.painter = Some(painter)
+        }
 
         if let (Some(next), Some(old)) = (&mut replacement.bus.wii, &mut self.state.bus.wii) {
             next.storage.title = old.storage.title;
@@ -369,7 +379,7 @@ impl GameCube {
         #[cfg(all(feature = "dynarec", target_arch = "x86_64"))]
         {
             let on = self.cache.enabled;
-            self.cache = crate::native::Cache::new();
+            self.cache = crate::gekko::Cache::new();
             self.cache.enabled = on;
         }
         self.profile = Default::default();

@@ -1,14 +1,15 @@
-use crate::{GameCube, RAM, bus::Bus};
-use std::io::{Read, Seek, SeekFrom};
+use crate::{
+    GameCube, RAM,
+    bus::Bus,
+    reader::{self, Reader},
+};
 use std::{fs::File, path::Path};
 
 fn word(bytes: &[u8], i: usize) -> u32 {
     u32::from_be_bytes(bytes[i..i + 4].try_into().unwrap())
 }
 fn read(file: &mut File, offset: u64, buf: &mut [u8]) -> Result<(), String> {
-    file.seek(SeekFrom::Start(offset))
-        .and_then(|_| file.read_exact(buf))
-        .map_err(|e| format!("Read at {offset:#x}: {e}"))
+    reader::read_at(file, offset, buf).map_err(|e| format!("Read at {offset:#x}: {e}"))
 }
 fn address(bus: &Bus, a: u32, n: usize, limit: usize) -> Result<usize, String> {
     let p = (a & 0x3fff_ffff) as usize;
@@ -172,14 +173,17 @@ impl GameCube {
             .as_ref()
             .ok_or("IPL startup requires a disc")?;
         let mut boot = Self::new();
-        boot.state.bus.disc = Some(disc.try_clone().map_err(|e| e.to_string())?);
+        // The game's shaders can compile while the boot ROM shows its picture.
+        boot.shaders = self.shaders.clone();
+        let clone = || disc.source().try_clone().map_err(|e| e.to_string());
+        boot.state.bus.disc = Some(Reader::new(clone()?));
         boot.state.bus.pal = self.state.bus.pal;
         boot.state.bus.ipl = Some(image.into_boxed_slice());
         // Hand off when the boot ROM jumps to the game entry the apploader
         // returned, which the prepared disc machine already starts at.
         boot.state.bus.handoff_pc = Some(self.state.cpu.pc);
         let mut entry = [0; 4];
-        let mut file = disc.try_clone().map_err(|e| e.to_string())?;
+        let mut file = clone()?;
         boot.state.bus.apploader_entry = read(&mut file, 0x2450, &mut entry)
             .ok()
             .map(|_| u32::from_be_bytes(entry));
@@ -201,6 +205,11 @@ impl GameCube {
         if let Some(mut engine) = self.state.bus.gx.engine.take() {
             engine.invalidate_frame();
             game.state.bus.gx.engine = Some(engine);
+        }
+        #[cfg(feature = "host-gpu")]
+        if let Some(mut painter) = self.state.bus.gx.painter.take() {
+            painter.reset();
+            game.state.bus.gx.painter = Some(painter);
         }
         game.display = std::mem::take(&mut self.display);
         game.state.bus.pads = self.state.bus.pads;
@@ -306,7 +315,7 @@ impl GameCube {
         m.state.cpu.pc = dol(|pos, out| read(&mut f, offset + pos, out), b, limit)?;
         m.identity = b.boot_identity();
         if disc {
-            b.disc = Some(f)
+            b.disc = Some(Reader::new(f))
         }
         Ok(m)
     }

@@ -20,6 +20,8 @@ use wgpu::*;
 mod detail;
 #[path = "enhanced.rs"]
 mod enhanced;
+#[path = "paint.rs"]
+pub(crate) mod paint;
 #[path = "shape.rs"]
 mod shape;
 #[path = "submit.rs"]
@@ -211,7 +213,9 @@ fn mark_video_planes(m: &mut [u32]) {
             continue;
         }
         let desc = m[j + 3];
-        if n == 3 || (desc >> 20) & 15 != 1 || m[j + 4] & 15 != 0 {
+        // Behind an indirect lookup, texels that are neighbours in the picture may lie
+        // anywhere in the plane.
+        if n == 3 || m[j + 1] >> 24 != 0 || (desc >> 20) & 15 != 1 || m[j + 4] & 15 != 0 {
             return;
         }
         planes[n] = (j, (desc & 1023) + 1, ((desc >> 10) & 1023) + 1);
@@ -240,6 +244,10 @@ fn planar_filter_requires_matched_chroma_planes() {
     mark_video_planes(&mut m);
     assert_eq!(m[a] | m[b] | m[c], 0);
     m[c + 3] = m[b + 3];
+    m[b + 1] = 8 << 24;
+    mark_video_planes(&mut m);
+    assert_eq!(m[a] | m[b] | m[c], 0);
+    m[b + 1] = 0;
     mark_video_planes(&mut m);
     assert_eq!(m[a] & m[b] & m[c], 1 << 25);
 }
@@ -571,7 +579,7 @@ impl Engine {
             return false;
         };
         let count = m[7] as usize;
-        let mut fine = [0; 16];
+        let mut fine = [[0; 2]; 16];
         let mut any = false;
         for (i, fine) in fine[..count].iter_mut().enumerate() {
             let d = HEADER + i * STAGE;
@@ -589,7 +597,12 @@ impl Engine {
             }
         }
         if any {
-            self.data.extend(fine[..count].iter().rev());
+            self.data.extend(
+                fine[..count]
+                    .iter()
+                    .rev()
+                    .flat_map(|&[at, part]| [part, at]),
+            );
         }
         any
     }
@@ -768,7 +781,8 @@ impl Engine {
             let able = t.format != 16
                 && !depth
                 && self.enhanced.as_ref().is_some_and(|(_, p)| p.can_pack());
-            let at = s.details.store(t.dest..t.dest + t.len, t.stride, able)?;
+            let rows = t.len.div_ceil(t.stride);
+            let at = s.details.store(t.dest, [t.stride, rows, t.stride], able)?;
             let k = s.target.k;
             let [x, y, w, h] = t.rect.map(|v| v as u32 * k);
             let words = t.stride as u32 / 4 * k;
@@ -1277,10 +1291,26 @@ impl Copy {
         );
     }
 }
+/// What draws for a machine. The exact engine is the reference for the other one.
+pub(crate) enum Renderer {
+    Exact(Engine),
+    Painter(Box<paint::Painter>),
+}
+impl Renderer {
+    pub fn create(device: &Device, queue: &Queue, wii: bool) -> Self {
+        // GCX_EXACT compares pictures and speed with the reference.
+        if cfg!(test) || std::env::var_os("GCX_EXACT").is_some() {
+            Self::Exact(Engine::create(device, queue, wii))
+        } else {
+            Self::Painter(Box::new(paint::Painter::create(device, queue, wii)))
+        }
+    }
+}
 #[derive(Clone)]
 pub(crate) struct Image {
     pub buffer: Arc<Buffer>,
     pub capture: Arc<()>,
+    /// Origin, row step and how the copy read the stored samples.
     pub rect: [u32; 4],
 }
 impl Engine {
@@ -1295,7 +1325,7 @@ impl Engine {
             // Pipelines compile on their own threads and fit every scale. No
             // guest state crosses threads and no frame waits for them.
             let shapes = shape::Shapes::default();
-            let pipelines = enhanced::Pipelines::new(&self.device, shapes.known.clone());
+            let pipelines = enhanced::Pipelines::new(&self.device, shapes.known.clone(), false);
             self.shapes = Some(shapes);
             let progress = pipelines.progress();
             self.enhanced = Some((Arc::new(Mutex::new(pipelines)), progress));
@@ -1394,6 +1424,7 @@ impl Engine {
         dest: usize,
         stride: usize,
         [x, y, width, rows, step]: [usize; 5],
+        alias: u32,
     ) {
         let Some(s) = &mut self.scaled else { return };
         let old = s
@@ -1424,13 +1455,14 @@ impl Engine {
         // covers the whole picture. The bands must fit one EFB together:
         // adjacent XFBs of successive frames do not, and stay separate.
         let band = s.copies.iter().rposition(|c| {
-            let [cx, cy, cstep, _] = c.image.rect;
+            let [cx, cy, cstep, view] = c.image.rect;
             let r = dest.wrapping_sub(c.dest) / stride;
             dest > c.dest
                 && (dest - c.dest).is_multiple_of(stride)
                 && c.width == width
                 && cx as usize == x
                 && cstep as usize == step
+                && view == alias
                 && r <= c.rows
                 && (r * step).is_multiple_of(256)
                 && cy as usize + ((r * step) >> 8) + read(rows) <= EFB_ROWS
@@ -1477,7 +1509,7 @@ impl Engine {
             let buffer = recycled
                 .filter(|b| Arc::strong_count(b) == 1)
                 .unwrap_or_else(create);
-            let rect = [x as u32, y as u32, step as u32, 0];
+            let rect = [x as u32, y as u32, step as u32, alias];
             (pairs, buffer, rect, [0, 0, EFB_ROWS as u32], None)
         };
         let (submitted, ready) = sync_channel(1);

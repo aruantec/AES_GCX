@@ -38,6 +38,10 @@ pub(crate) struct Storage {
     /// address, result), delivered by the IPC layer. Not part of states.
     #[serde(skip)]
     pub(crate) bt: crate::bluetooth::Controller,
+    /// Requests that wait for a change of the SD slot: 1 for a card that comes and 2 for
+    /// one that goes. Not part of states.
+    #[serde(skip)]
+    slot: Vec<(u32, u32)>,
     #[serde(skip)]
     drive_error: u32,
     #[serde(skip)]
@@ -194,6 +198,7 @@ impl GameCube {
             return Err("Expected 512-byte sectors up to 64 MiB".into());
         }
         s.sd = image.to_vec();
+        s.slot_changed(1);
         Ok(())
     }
     pub fn sd_card(&self) -> Option<&[u8]> {
@@ -202,12 +207,18 @@ impl GameCube {
     }
     pub fn eject_sd(&mut self) -> Option<Vec<u8>> {
         let s = self.storage_mut().ok()?;
-        (!s.sd.is_empty()).then(|| std::mem::take(&mut s.sd))
+        if s.sd.is_empty() {
+            return None;
+        }
+        s.slot_changed(2);
+        Some(std::mem::take(&mut s.sd))
     }
 }
 const DI: &str = "/dev/di";
 const FS: &str = "/dev/fs";
 const SD: &str = "/dev/sdio/slot0";
+/// The same page lists a second slot. It never has a card here.
+const SECOND_SD: &str = "/dev/sdio/slot1";
 const ES: &str = "/dev/es";
 const STM: &str = "/dev/stm/immediate";
 const STM_EVENTS: &str = "/dev/stm/eventhook";
@@ -218,7 +229,7 @@ const BT: &str = "/dev/usb/oh1/57e/305";
 fn device(path: &str) -> bool {
     matches!(
         path,
-        FS | SD | DI | ES | STM | STM_EVENTS | BT | KD | KD_TIME
+        FS | SD | SECOND_SD | DI | ES | STM | STM_EVENTS | BT | KD | KD_TIME
     )
 }
 /// A request IOS acknowledges but does not complete yet (the STM event
@@ -365,6 +376,35 @@ impl Storage {
                     }
             })
     }
+    /// Place and size of the first read that the drive has to do. Other requests have no
+    /// size.
+    pub fn drive_work(&self, ram: &mut [u8], mem: &mut [u8]) -> Option<(u64, usize)> {
+        let (at, _) = self.done.iter().find(|d| d.1 == PENDING)?;
+        let words = request(ram, mem, *at)?;
+        let read = words[0] == 6 && words[3] == 0x71;
+        let place = di_place(words, ram, mem).filter(|_| read);
+        Some(place.map_or((0, 0), |[len, at]| {
+            (u64::from(at) * 4, len.min(words[7]) as usize)
+        }))
+    }
+    /// The drive is done with its first request.
+    pub fn finish_read(
+        &mut self,
+        ram: &mut [u8],
+        mem: &mut [u8],
+        disc: Option<&mut crate::wii::Partition>,
+    ) {
+        let Some(i) = self.done.iter().position(|d| d.1 == PENDING) else {
+            return;
+        };
+        let Some((at, _)) = self.done.remove(i) else {
+            return;
+        };
+        let result = request(ram, mem, at).ok_or(-4);
+        let result =
+            result.and_then(|words| di_request(words, ram, mem, disc, &mut self.drive_error));
+        self.done.push_back((at, result.unwrap_or_else(|e| e)));
+    }
     /// One IPC request read from guest address `at`.
     pub fn command(
         &mut self,
@@ -372,7 +412,7 @@ impl Storage {
         words: [u32; 8],
         ram: &mut [u8],
         mem: &mut [u8],
-        disc: Option<&mut crate::wii::Partition>,
+        mut disc: Option<&mut crate::wii::Partition>,
     ) -> Reply {
         let [op, _, fd, a, b, c, d, e] = words;
         if op == 1 {
@@ -403,10 +443,22 @@ impl Storage {
             return Ok(0);
         }
         if h.name == DI {
+            // The drive takes its time for a read, and what comes next has to wait.
+            let read = op == 6 && a == 0x71;
+            if let Some(disc) = disc.as_deref_mut()
+                && (read || self.done.iter().any(|d| d.1 == PENDING))
+            {
+                if let (true, Some([len, at])) = (read, di_place(words, ram, mem)) {
+                    disc.expect(u64::from(at) * 4, len.min(e) as usize);
+                }
+                self.done.push_back((at, PENDING));
+                return Err(PENDING);
+            }
             return di_request(words, ram, mem, disc, &mut self.drive_error);
         }
-        if h.name == SD {
-            return self.sd_command(words, ram, mem);
+        if h.name == SD || h.name == SECOND_SD {
+            let second = h.name == SECOND_SD;
+            return self.sd_command(at, second, words, ram, mem);
         }
         if h.name == ES {
             let title = disc.as_deref().map(|d| Title {
@@ -820,7 +872,26 @@ impl Storage {
         }
         Ok(0)
     }
-    fn sd_command(&mut self, words: [u32; 8], ram: &mut [u8], mem: &mut [u8]) -> Reply {
+    /// Answers those who wait for this change of the slot.
+    fn slot_changed(&mut self, event: u32) {
+        let done = &mut self.done;
+        self.slot.retain(|&(at, wanted)| {
+            if wanted == event {
+                done.push_back((at, 0))
+            }
+            wanted != event
+        });
+    }
+    /// Assumptions the page does not state: a request for a state that the slot has already
+    /// is answered at once, and a cancelled one with the error of a closed file.
+    fn sd_command(
+        &mut self,
+        at: u32,
+        second: bool,
+        words: [u32; 8],
+        ram: &mut [u8],
+        mem: &mut [u8],
+    ) -> Reply {
         let [op, _, _, io, b, c, d, e] = words;
         let (input, size, out, len) = match op {
             6 => (b, c, d, e),
@@ -830,7 +901,16 @@ impl Storage {
             }
             _ => return Err(-101),
         };
-        let inserted = !self.sd.is_empty();
+        let inserted = !self.sd.is_empty() && !second;
+        // Those who wait at the second slot are never called.
+        let waits = |event: u32| event | u32::from(second) << 8;
+        if crate::wii::trace_ipc() && io == 7 {
+            let p = bank(ram, mem, input, 36).ok_or(-101)?;
+            eprintln!(
+                "sd command {:x?}",
+                [0, 1, 2, 3, 4, 5, 6].map(|i| word(p, i))
+            );
+        }
         if io == 6 {
             return Ok(0);
         }
@@ -846,10 +926,27 @@ impl Storage {
                 }
             }
             4 if inserted => 0x10000,
-            7 if inserted && size >= 36 => {
+            7 if size >= 36 => {
                 let p = bank(ram, mem, input, 36).ok_or(-101)?;
                 let cmd = word(p, 0);
                 match cmd {
+                    0x40 if matches!(word(p, 3), 1 | 2) => {
+                        let event = word(p, 3);
+                        if (event == 1) != inserted {
+                            self.slot.push((at, waits(event)));
+                            return Err(PENDING);
+                        }
+                        event
+                    }
+                    0x41 => {
+                        let event = waits(word(p, 3));
+                        let (gone, left) = self.slot.iter().partition(|w| w.1 == event);
+                        self.slot = left;
+                        let gone: Vec<(u32, u32)> = gone;
+                        self.done.extend(gone.into_iter().map(|w| (w.0, -101)));
+                        0
+                    }
+                    _ if !inserted => return Err(-101),
                     7 | 13 | 16 => 0x900,
                     17 | 18 | 24 | 25 => {
                         let start = word(p, 3) as usize;
@@ -1333,6 +1430,16 @@ fn di_request(
         _ => Ok(0x80),
     }
 }
+/// The words of a request.
+fn request(ram: &mut [u8], mem: &mut [u8], at: u32) -> Option<[u32; 8]> {
+    let bytes = bank(ram, mem, at, 32)?;
+    Some(std::array::from_fn(|i| word(bytes, i)))
+}
+/// Size and place of a read, which follow the command.
+fn di_place(words: [u32; 8], ram: &mut [u8], mem: &mut [u8]) -> Option<[u32; 2]> {
+    let bytes = bank(ram, mem, words[4], 12).filter(|_| words[5] >= 12)?;
+    Some([word(bytes, 1), word(bytes, 2)])
+}
 /// DI ioctlv 0x8b OpenPartition: command, ticket and certificates in, the
 /// TMD (0x49e4 bytes) and the ES error word out.
 fn di_open_partition(
@@ -1766,6 +1873,42 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_wait_for_the_card_slot_ends_with_the_card_or_when_it_is_cancelled() {
+        let mut g = Guest::new();
+        let fd = g.open("/dev/sdio/slot0", 0).unwrap() as u32;
+        let request = |g: &mut Guest, at: u32, command: u32, event: u32| {
+            let words = [command, 0, 0, event, 0, 0, 0, 0, 0];
+            g.put(INPUT, &words.map(u32::to_be_bytes).concat());
+            let words = [6, 0, fd, 7, INPUT, 36, DATA, 16];
+            g.store.command(at, words, &mut g.ram, &mut [], None)
+        };
+        // There is no card, so its removal is over and its insertion is to come.
+        assert_eq!(request(&mut g, 0x20, 0x40, 2), Ok(0));
+        assert_eq!(request(&mut g, 0x40, 0x40, 1), Err(PENDING));
+        assert!(g.store.done.is_empty());
+        assert_eq!(request(&mut g, 0x60, 0x41, 1), Ok(0));
+        assert_eq!(g.store.done.pop_front(), Some((0x40, -101)));
+        assert_eq!(request(&mut g, 0x80, 0x40, 1), Err(PENDING));
+        g.store.slot_changed(2);
+        assert!(g.store.done.is_empty());
+        g.store.slot_changed(1);
+        assert_eq!(g.store.done.pop_front(), Some((0x80, 0)));
+        assert!(g.store.done.is_empty() && g.store.slot.is_empty());
+        // The second slot is there, but nothing ever happens to it.
+        let fd = g.open("/dev/sdio/slot1", 0).unwrap() as u32;
+        g.put(
+            INPUT,
+            &[0x40, 0, 0, 1, 0, 0, 0, 0, 0]
+                .map(u32::to_be_bytes)
+                .concat(),
+        );
+        let words = [6, 0, fd, 7, INPUT, 36, DATA, 16];
+        let reply = g.store.command(0xa0, words, &mut g.ram, &mut [], None);
+        assert_eq!(reply, Err(PENDING));
+        g.store.slot_changed(1);
+        assert!(g.store.done.is_empty() && g.store.slot.len() == 1);
+    }
     #[test]
     fn setting_txt_holds_region_lines_under_the_xor_stream() {
         let mut store = Storage::default();

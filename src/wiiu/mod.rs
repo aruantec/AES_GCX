@@ -12,7 +12,7 @@ mod draw;
 mod fs;
 mod gx2;
 #[cfg(all(feature = "dynarec", target_arch = "x86_64"))]
-mod jit;
+pub(crate) mod jit;
 mod kernel;
 mod latte;
 mod marks;
@@ -954,6 +954,7 @@ impl WiiU {
         {
             return Err("Invalid Wii U process state".into());
         }
+        s.video.reopen(&mut s.mem)?;
         s.video.succeed(&mut self.process.video);
         if self.process.mem.whole() {
             // Translated code is faster with it, also when the state uses little of it.

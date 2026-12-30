@@ -4,7 +4,7 @@
 struct CopyParams {
     rect: vec4u, // x, y, width, height
     info: vec4u, // format, sampling step, words per row, pixel format
-    out: vec4u,  // first word of the result
+    out: vec4u,  // first word of the result, samples per pixel, words between rows
 }
 @group(0) @binding(0) var<uniform> params: CopyParams;
 @group(0) @binding(2) var<storage,read_write> packed: array<u32>;
@@ -63,8 +63,10 @@ fn pair(c:vec4u,fmt:u32)->vec2u{
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) id: vec3u) {
     if (id.x >= params.info.z) {return;}
-    let out = params.out.x + id.y * params.info.z + id.x;
+    let out = params.out.x + id.y * select(params.out.z, params.info.z, params.out.z == 0u) + id.x;
     let fmt = params.info.x & 31u;
+    if (fmt == 17u) {packed[out] = stored(params.rect.xy+id.xy);return;}
+    if (fmt == 18u) {packed[out] = deep(params.rect.xy+id.xy);return;}
     if (fmt == 16u) {
         let c = params.rect.xy + vec2u(id.x * 2u, (id.y * params.info.y)>>8u);
         let a = vec3i(components(color(c)).rgb);

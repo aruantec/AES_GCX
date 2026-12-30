@@ -91,20 +91,22 @@ impl Nunchuk<'_> {
     pub fn resume(&mut self) {
         self.0[MUTED] = 0;
     }
-    /// Take one field's input and return the phase of the shaking hand, if
-    /// there is a Nunchuk.
-    pub fn update(&mut self, pad: &Pad) -> Option<usize> {
-        if !self.connected() {
-            return None;
-        }
-        self.sample(pad);
+    /// Take one field's input and return the phase of the shaking hand. Z shakes
+    /// with a Nunchuk. Without one Z is taken, but C is free.
+    pub fn update(&mut self, pad: &Pad) -> usize {
+        let button = if self.connected() {
+            self.sample(pad);
+            buttons::Z
+        } else {
+            buttons::C
+        };
         let phase = &mut self.0[PHASE];
-        *phase = if pad.buttons & buttons::Z != 0 {
+        *phase = if pad.buttons & button != 0 {
             *phase % 20 + 1
         } else {
             0
         };
-        Some(usize::from(*phase))
+        usize::from(*phase)
     }
     fn sample(&mut self, pad: &Pad) {
         let axis = |i: usize| {
@@ -323,7 +325,7 @@ mod tests {
     fn plugging_reports_changes_once_and_clears_the_session() {
         let mut bytes = vec![ABSENT; LEN];
         let mut n = Nunchuk(&mut bytes);
-        assert!(!n.plug(false) && n.update(&Pad::default()).is_none());
+        assert!(!n.plug(false) && n.update(&Pad::default()) == 0);
         assert_eq!(n.stream(), [0; 21]);
         assert!(n.plug(true) && !n.plug(true) && n.connected());
         n.write(0x4c, &[1, 2, 3, 4]);
@@ -339,14 +341,19 @@ mod tests {
     fn shaking_repeats_until_the_button_is_released() {
         let mut bytes = vec![ABSENT; LEN];
         let mut n = Nunchuk(&mut bytes);
-        assert!(n.plug(true));
-        let shake = Pad {
-            buttons: buttons::Z,
-            ..Pad::default()
-        };
-        let phases: Vec<usize> = (0..22).filter_map(|_| n.update(&shake)).collect();
-        assert!(phases[..20].iter().copied().eq(1..=20));
-        assert_eq!(phases[20..], [1, 2]);
-        assert_eq!(n.update(&Pad::default()), Some(0));
+        for (nunchuk, button, other) in [
+            (false, buttons::C, buttons::Z),
+            (true, buttons::Z, buttons::C),
+        ] {
+            assert_eq!(n.plug(nunchuk), nunchuk);
+            let press = |buttons| Pad {
+                buttons,
+                ..Pad::default()
+            };
+            let phases: Vec<usize> = (0..22).map(|_| n.update(&press(button))).collect();
+            assert!(phases[..20].iter().copied().eq(1..=20));
+            assert_eq!(phases[20..], [1, 2]);
+            assert_eq!(n.update(&press(other)), 0);
+        }
     }
 }

@@ -550,6 +550,14 @@ impl Asm {
     pub fn ret(&mut self) {
         self.put(0xc3)
     }
+    pub fn callr(&mut self, r: u8) {
+        self.op(0, false, 0, 0xff, 2, Rm::R(r), false, 0)
+    }
+    pub fn call_to(&mut self, target: usize) {
+        self.put(0xe8);
+        self.put32(0);
+        self.link(self.pos - 4, target)
+    }
     pub fn jmpr(&mut self, r: u8) {
         self.op(0, false, 0, 0xff, 4, Rm::R(r), false, 0)
     }

@@ -16,11 +16,13 @@ use crate::wiiu::{
     texture::{Description, Kind},
     tiles, video,
 };
-use std::sync::mpsc::channel;
+use std::sync::mpsc::{Receiver, channel};
 use wgpu as w;
 
 /// Pictures for which a target surely keeps its memory.
 const RECENT: u64 = 2;
+/// Pictures without a request until the processor does not count as interested in a part.
+const ASKED: u64 = 4;
 /// Pictures after which an unused texture goes away.
 const AGE: u64 = 900;
 
@@ -66,6 +68,10 @@ pub(super) struct Part {
     pub drawn: bool,
     /// The picture that was drawn last.
     picture: u64,
+    /// How often that was done for it so far.
+    times: u32,
+    /// The picture in which the processor asked for the contents and `times` for them.
+    asked: Option<(u64, u32)>,
     /// The first picture since when it has been drawn again and again.
     since: u64,
     /// Not performed yet.
@@ -217,6 +223,17 @@ pub(super) struct Images {
     pub picture: u64,
     /// Linear parts that the processor may read after the next synchronization.
     wanted: Vec<(u32, usize)>,
+    /// Parts that the processor is going to ask for, as it did in the last pictures.
+    pub due: Vec<(u32, usize)>,
+    /// Those that the host copies already.
+    early: Vec<Early>,
+}
+struct Early {
+    /// Of the texture.
+    number: u64,
+    part: usize,
+    order: u64,
+    contents: Receiver<Contents>,
 }
 
 impl std::ops::Index<u32> for Images {
@@ -232,6 +249,11 @@ impl std::ops::IndexMut<u32> for Images {
 }
 
 impl Images {
+    /// Copies for the processor that it has not asked for yet.
+    #[cfg(test)]
+    pub fn ahead(&self) -> usize {
+        self.early.len()
+    }
     /// Identity of a texture, which a reused place in the list does not have.
     pub fn number(&self, id: u32) -> Option<u64> {
         Some(self.list.get(id as usize)?.as_ref()?.number)
@@ -279,12 +301,19 @@ impl Images {
         if picture - p.picture > RECENT {
             p.since = picture;
         }
+        p.times = if p.picture == picture { p.times + 1 } else { 1 };
         p.order = order;
         p.picture = picture;
         p.drawn = true;
         p.loaded = true;
+        let due = p
+            .asked
+            .is_some_and(|(last, times)| last + ASKED >= picture && times == p.times);
         if !image.overlaps.is_empty() {
             self.epoch += 1;
+        }
+        if due {
+            self.due.push((id, part));
         }
     }
 }
@@ -1035,65 +1064,44 @@ impl Front {
         if self.compare(id, part, m) {
             return self.replace(id, part, m);
         }
+        let picture = self.images.picture;
         let image = &self.images[id];
         if !image.exact || image.samples > 1 {
             return Ok(());
         }
-        if careful || self.images.picture > image.picture + 1 {
+        if careful || picture > image.picture + 1 {
             if !image.matches(part, m) {
                 return Ok(());
             }
         }
-        self.settle(id, part);
-        self.end_pass();
-        self.use_image(id);
-        let image = &self.images[id];
-        let (mip, slice) = image.place(part);
-        let mut from = info(&image.texture, mip, slice);
-        let [width, height, _] = image.desc.size(mip);
-        if image.scale > 1 {
-            let format = image.desc.format.data().wgpu();
-            if !self.caps.target(format) {
+        let (number, order) = (image.number, image.parts[part].order);
+        let same = |e: &Early| (e.number, e.part, e.order) == (number, part, order);
+        let early = self.images.early.iter().position(same);
+        let contents = if let Some(i) = early {
+            self.images.early.swap_remove(i).contents
+        } else {
+            self.settle(id, part);
+            let Some(contents) = self.request(id, part) else {
                 return Ok(());
-            }
-            let texture = self.device.create_texture(&w::TextureDescriptor {
-                label: None,
-                size: w::Extent3d {
-                    width,
-                    height,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: w::TextureDimension::D2,
-                format,
-                usage: w::TextureUsages::RENDER_ATTACHMENT | w::TextureUsages::COPY_SRC,
-                view_formats: &[],
-            });
-            let to = info(&texture, 0, 0);
-            let area = [width, height];
-            blit::blit(self, &from, &to, area.map(|v| v as f32), area);
-            from = to;
-        }
-        let desc = self.images[id].desc;
-        let block = desc.format.block() as u32;
-        let (reply, result) = channel();
-        self.batch.commands.push(Command::Read {
-            from,
-            size: [width, height].map(|v| v.next_multiple_of(block)),
-            row: desc.row(mip) as u32,
-            rows: desc.rows(mip) as u32,
-            reply,
-        });
-        self.submit(false);
-        let data = timed(Time::Read, || result.recv()).map_err(|_| "no data from the GPU")?;
+            };
+            self.submit(false);
+            contents
+        };
+        let device = &self.device;
+        let data = timed(Time::Read, || contents.recv().map(|c| c.wait(device)));
+        let data = data.map_err(|_| "no data from the GPU")?;
+        let image = &mut self.images[id];
+        let desc = image.desc;
+        let (mip, slice) = image.place(part);
         if data.len() != desc.bytes(mip) {
             return Err("incomplete data from the GPU".into());
         }
-        let area = self.images[id].areas[part];
+        if !careful {
+            image.parts[part].asked = Some((picture, image.parts[part].times));
+        }
+        let area = image.areas[part];
         // Later contents of the same memory stay the valid ones, unless a program has
         // replaced them already.
-        let order = self.images[id].parts[part].order;
         let mut later = Vec::new();
         for o in &self.images[id].overlaps {
             let image = &self.images[o.other];
@@ -1116,6 +1124,90 @@ impl Front {
             self.compare(other, theirs, m);
         }
         Ok(())
+    }
+
+    /// Lets the host copy the parts that the processor is going to ask for, once nothing
+    /// draws to them any more. Between draws only.
+    pub(super) fn read_due(&mut self) {
+        let mut any = false;
+        for (id, part) in std::mem::take(&mut self.images.due) {
+            let Some(number) = self.images.number(id) else {
+                continue;
+            };
+            if self.uses(id, part) {
+                self.images.due.push((id, part));
+                continue;
+            }
+            let image = &self.images[id];
+            let Part {
+                drawn,
+                clear,
+                order,
+                ..
+            } = image.parts[part];
+            if !drawn || clear.any() || !image.exact || image.samples > 1 {
+                continue;
+            }
+            if let Some(contents) = self.request(id, part) {
+                let early = &mut self.images.early;
+                early.retain(|e| (e.number, e.part) != (number, part));
+                early.push(Early {
+                    number,
+                    part,
+                    order,
+                    contents,
+                });
+                any = true;
+            }
+        }
+        if any {
+            self.submit(false);
+        }
+    }
+
+    /// Adds a copy of a part for the processor to the batch.
+    fn request(&mut self, id: u32, part: usize) -> Option<Receiver<Contents>> {
+        self.end_pass();
+        self.use_image(id);
+        let image = &self.images[id];
+        let (mip, slice) = image.place(part);
+        let mut from = info(&image.texture, mip, slice);
+        let [width, height, _] = image.desc.size(mip);
+        if image.scale > 1 {
+            let format = image.desc.format.data().wgpu();
+            if !self.caps.target(format) {
+                return None;
+            }
+            let texture = self.device.create_texture(&w::TextureDescriptor {
+                label: None,
+                size: w::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: w::TextureDimension::D2,
+                format,
+                usage: w::TextureUsages::RENDER_ATTACHMENT | w::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            let to = info(&texture, 0, 0);
+            let area = [width, height];
+            blit::blit(self, &from, &to, area.map(|v| v as f32), area);
+            from = to;
+        }
+        let desc = self.images[id].desc;
+        let block = desc.format.block() as u32;
+        let (reply, contents) = channel();
+        self.batch.commands.push(Command::Read {
+            from,
+            size: [width, height].map(|v| v.next_multiple_of(block)),
+            row: desc.row(mip) as u32,
+            rows: desc.rows(mip) as u32,
+            reply,
+        });
+        Some(contents)
     }
 
     /// Writes drawn contents of an area back. Not everything, if `all` is not set: only
@@ -1263,6 +1355,9 @@ impl Front {
             }
         }
         let gone = self.images.list[id as usize].take();
+        if let Some(gone) = &gone {
+            self.images.early.retain(|e| e.number != gone.number);
+        }
         for o in gone.iter().flat_map(|i| &i.overlaps) {
             if let Some(Some(other)) = self.images.list.get_mut(o.other as usize) {
                 other.overlaps.retain(|o| o.other != id);

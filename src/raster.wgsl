@@ -1,8 +1,10 @@
 // The scene buffer holds draw programs, tiled texture bytes and triangles.
 // All offsets are word offsets except for the texture addresses.
 @group(0) @binding(0) var<storage,read> scene:array<u32>;
+//<exact>
 @group(0) @binding(1) var<storage,read> bins:array<u32>;
 @group(0) @binding(2) var<storage,read_write> fb:array<u32>;
+//</exact>
 // Samples per native pixel on each axis. Enhanced entry points raise it.
 var<private> density:u32=1u;
 // `word` reads texture memory and `enlarged` tells whether a stage may have an
@@ -11,6 +13,7 @@ var<private> density:u32=1u;
 // parts are repeated for each stage.
 // `code` reads a word of a draw program for its structure. `stages` and
 // `taps` loop over stages and texels. See general.wgsl and shape.rs.
+// The parts for triangles from the CPU have replacements in paint.wgsl.
 
 fn byteAt(addr:u32)->u32 {
     return (word(addr>>2u) >> ((addr&3u)*8u)) & 255u;
@@ -47,9 +50,10 @@ fn coord(v:i32,n:u32,mode:u32)->u32 {
     return u32(clamp(v,0,size-1));
 }
 //<stage>
-// `fine` is the address of an enlarged base level, or zero.
+// `fine` is the address of an enlarged base level, or zero, and the columns and rows of
+// texels that it has if there are not all of them. The others are in the native texture.
 // `o` is the offset of a stage or an indirect binding in draw program `m`.
-fn texel(m:u32,o:u32,uv:vec2f,delta:vec2f,level:u32,filtered:bool,fine:u32)->vec4i {
+fn texel(m:u32,o:u32,uv:vec2f,delta:vec2f,level:u32,filtered:bool,fine:vec2u)->vec4i {
     let st=m+o;
     var base=code(m,o+5u);
     if (base==0xffffffffu){return vec4i(255);}
@@ -72,10 +76,18 @@ fn texel(m:u32,o:u32,uv:vec2f,delta:vec2f,level:u32,filtered:bool,fine:u32)->vec
         xy*=bitcast<f32>((127u-level)<<23u);
     }
     //</lod>
-    if(level==0u && fine!=0u){
-        base=fine;
-        size*=density;
-        xy*=f32(density);
+    var pitch=size.x;
+    if(level==0u && fine.x!=0u){
+        let have=vec2u(fine.y&65535u,fine.y>>16u);
+        let inside=(xy>=vec2f(0.)) & (xy<vec2f(have)-vec2f(0.5/f32(density)));
+        if(all((have==vec2u(0u)) | inside)){
+            let fmt=(desc>>20u)&15u;
+            let sx=select(2u,3u,fmt==0u || fmt==1u || fmt==2u || fmt==8u || fmt==9u || fmt==14u);
+            pitch=((((size.x-1u)>>sx)+1u)<<sx)*density;
+            base=fine.x;
+            size*=density;
+            xy*=f32(density);
+        }
     }
     var linear=filtered || (density>1u && (code(m,o)&0x2000000u)!=0u);
     let pos=xy-select(vec2f(0.),vec2f(0.5),linear);
@@ -88,10 +100,10 @@ fn texel(m:u32,o:u32,uv:vec2f,delta:vec2f,level:u32,filtered:bool,fine:u32)->vec
     let y0=coord(cell.y,size.y,mode>>2u);
     let frac=vec2i((pos-whole)*128.);
     linear=linear && any(frac!=vec2i(0));
-    if(!linear){return sampleTexel(base,desc,mode,size.x,x0,y0);}
+    if(!linear){return sampleTexel(base,desc,mode,select(size.x,pitch,fine.x!=0u),x0,y0);}
     let x1=coord(cell.x+1,size.x,mode);
     let y1=coord(cell.y+1,size.y,mode>>2u);
-    let sum=taps(base,desc,mode,size.x,vec2u(x0,x1),vec2u(y0,y1),frac);
+    let sum=taps(base,desc,mode,select(size.x,pitch,fine.x!=0u),vec2u(x0,x1),vec2u(y0,y1),frac);
     return (sum+vec4i(8192))>>vec4u(14);
 }
 //</stage>
@@ -205,6 +217,7 @@ fn reg(m:u32)->vec4i{
     let n=unpackColor(scene[m])+256*unpackColor(scene[m+8u]);
     return (n<<vec4u(21))>>vec4u(21);
 }
+//<exact>
 // Attributes of texture coordinate k at the three vertices: S, T and the
 // divisor of a projective generator.
 struct Attributes { s:vec3f, t:vec3f, q:vec3f }
@@ -254,6 +267,20 @@ fn detail(m:u32,o:u32,uv:vec2f,t:u32,q:vec3f,projective:bool)->u32{
     let lo=(limits&255u)<<1u;let hi=((limits>>8u)&255u)<<1u;
     return min(max(u32(max(level,0)),lo),hi)|select(0u,0x80000000u,level<=0);
 }
+fn secondColor(s:Sample)->vec4i {
+    let c=vec4f(unpackColor(scene[s.t+30u]))*s.weights.x+vec4f(unpackColor(scene[s.t+37u]))*s.weights.y+vec4f(unpackColor(scene[s.t+44u]))*s.weights.z;
+    return vec4i(floor(c+vec4f(0.5)));
+}
+//</exact>
+//<indirect>
+// An indirect map and the texture it moves often share their texel edges. A
+// small step, larger than the rounding of both, puts samples right at an edge
+// behind it in both of them.
+fn texels(m:u32,o:u32,uv:vec2f)->vec2f{
+    let su=scene[m+o+6u];
+    return (uv+vec2f(0.00000095367431640625))*vec2f(f32((su&65535u)+1u),f32((su>>16u)+1u));
+}
+//</indirect>
 //<stage>
 fn sampleStage(m:u32,o:u32,uv:vec2f,t:u32,q:vec3f,projective:bool)->vec4i{
     var base=stageUV(m,o,uv,t,q,projective);
@@ -279,12 +306,11 @@ fn sampleStage(m:u32,o:u32,uv:vec2f,t:u32,q:vec3f,projective:bool)->vec4i{
         var at=o;
         loop {
             let rel=code(m,at+1u)>>24u;
-            let su=scene[m+at+6u];
-            let size=vec2f(f32((su&65535u)+1u),f32((su>>16u)+1u));
-            if(rel==0u){delta+=base*size;break;}
+            if(rel==0u){delta+=texels(m,at,base);break;}
             let p=m+at+rel;
             let cmd=code(m,at+rel+7u);
-            let tex=texel(m,at+rel,stageUV(m,at+rel,uv,t,q,projective),vec2f(0.),0u,(code(m,at+rel)&0x1000000u)!=0u,0u);
+            let place=texels(m,at+rel,stageUV(m,at+rel,uv,t,q,projective));
+            let tex=texel(m,at+rel,vec2f(0.),place,0u,(code(m,at+rel)&0x1000000u)!=0u,vec2u(0u));
             let mask=vec3u(16,32,64);
             let v=tex.abg-select(vec3i(0),vec3i(128),(vec3u(cmd)&mask)!=vec3u(0));
             let mat=vec3u(scene[p],scene[p+1u],scene[p+2u]);
@@ -294,7 +320,7 @@ fn sampleStage(m:u32,o:u32,uv:vec2f,t:u32,q:vec3f,projective:bool)->vec4i{
             let b=vec3i(mat<<vec3u(10))>>vec3u(21);
             let offset=vec2f(f32(dot(a,v)),f32(dot(b,v)))*scaleBy;
             base=select(base,vec2f(0.),((vec2u(cmd)>>vec2u(13,16))&vec2u(7))==vec2u(6));
-            delta+=base*size+offset;
+            delta+=texels(m,at,base)+offset;
             if(at==14u || (cmd&0x100000u)==0u){break;}
             at-=8u;
             base=stageUV(m,at,uv,t,q,projective);
@@ -303,12 +329,15 @@ fn sampleStage(m:u32,o:u32,uv:vec2f,t:u32,q:vec3f,projective:bool)->vec4i{
     }
     //</indirect>
     // Blend two mipmap levels when the filter asks for it.
-    var fine=0u;
-    if(enlarged() && (flags>>31u)!=0u){fine=scene[m-1u-(o-14u)/8u];}
+    var fine=vec2u(0u);
+    if(enlarged() && (flags>>31u)!=0u){
+        let at=m-1u-(o-14u)/4u;
+        fine=vec2u(scene[at],scene[at-1u]);
+    }
     var color=texel(m,o,base,delta,level,linear,fine);
     //<lod>
     if(part!=0){
-        color=(color*(32-part)+texel(m,o,base,delta,level+1u,linear,0u)*part+vec4i(16))>>vec4u(5);
+        color=(color*(32-part)+texel(m,o,base,delta,level+1u,linear,vec2u(0u))*part+vec4i(16))>>vec4u(5);
     }
     //</lod>
     return color;
@@ -378,8 +407,7 @@ fn stage(m:u32,i:u32,p:ptr<function,Tev>,s:Sample) {
     let channel=(code(m,o+3u)>>26u)&3u;
     var ras=primary;
     if(channel==1u){
-        let second=vec4f(unpackColor(scene[s.t+30u]))*s.weights.x+vec4f(unpackColor(scene[s.t+37u]))*s.weights.y+vec4f(unpackColor(scene[s.t+44u]))*s.weights.z;
-        ras=vec4i(floor(second+vec4f(0.5)));
+        ras=secondColor(s);
     }else if(channel>1u){ras=vec4i(0);}
     if((code(m,o)&0x40000000u)!=0u){
         let tables=code(m,13u);
@@ -509,6 +537,7 @@ fn blend(mode:u32,src:vec4i,dst:u32)->u32 {
     let rgb=vec3u(clamp(out,vec3i(0),vec3i(255)));
     return alpha<<24u|rgb.x<<16u|rgb.y<<8u|rgb.z;
 }
+//<exact>
 // A position on the hardware's grid of 1/16 pixel. The upper halves hold
 // the way to the exact corner, for the enhanced picture.
 fn point(i:u32)->vec2i{return vec2i(i32(scene[i]&65535u),i32(scene[i+1u]&65535u));}
@@ -540,6 +569,7 @@ fn vertexColor(t:u32,weights:vec3f)->vec4i {
 fn firstCoord(t:u32,q:vec3f)->vec2f {
     return vec2f(dot(q,values(t+4u)),dot(q,values(t+5u)))*(1.0/(q.x+q.y+q.z));
 }
+//</exact>
 //<depth>
 // Depth of a draw whose last stage samples a Z texture.
 fn textureDepth(m:u32,uv:vec2f,t:u32,q:vec3f,z:u32)->u32 {

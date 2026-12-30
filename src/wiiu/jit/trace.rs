@@ -210,7 +210,8 @@ pub fn uses(w: u32) -> Uses {
                 (u.reads, u.writes) = (di | bi, ai)
             }
             26 | 824 | 922 | 954 => (u.reads, u.writes) = (di, ai),
-            144 => u.reads = di,
+            83 => u.writes = di,
+            144 | 146 => u.reads = di,
             467 => {
                 u.reads = di;
                 match a {

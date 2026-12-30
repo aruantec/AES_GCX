@@ -17,42 +17,46 @@
 //!   interpreter executes operations that could combine two of them.
 //! - FPSCR has the same bits as in the interpreter: the class of the last comparison and
 //!   what the application writes, but no exception bits.
-mod asm;
-mod emit;
-mod state;
+pub(crate) mod asm;
+pub(crate) mod emit;
+pub(crate) mod state;
 #[cfg(test)]
-mod tests;
-mod trace;
+pub(crate) mod tests;
+pub(crate) mod trace;
 use super::memory::Memory;
 use crate::{Cpu, cpu::Native};
 use asm::*;
-use emit::{BIAS, Emit, native, pc_slot};
+use emit::{BIAS, Emit, Kind, native, pc_slot};
 use std::collections::HashMap;
 use std::mem::offset_of;
 
 /// Addresses below belong to the system.
 const LOWEST: u32 = 0x0101_0000;
-const SPACE: usize = 192 << 20;
+pub(crate) const SPACE: usize = 192 << 20;
 /// Start of the part for ways out of traces, which are seldom used.
-const COLD: usize = 64 << 20;
+pub(crate) const COLD: usize = 64 << 20;
 /// The longest translation of a trace is much shorter.
-const RESERVE: usize = 1 << 20;
+pub(crate) const RESERVE: usize = 1 << 20;
 /// Runs of a piece of code before it is translated.
-const WARM: u8 = 12;
+pub(crate) const WARM: u8 = 12;
+/// Instructions of a trace for the end of a run.
+const BRIEF: usize = 16;
 /// Nothing at this address can be translated.
-const NEVER: u8 = 255;
+pub(crate) const NEVER: u8 = 255;
 const CA: u32 = 1 << 29;
 
 /// Why native code was left.
-mod reason {
+pub(crate) mod reason {
     pub const MISS: u32 = 0;
     pub const STEP: u32 = 1;
     pub const LOW: u32 = 2;
     pub const IDLE: u32 = 3;
     pub const STALE: u32 = 4;
+    /// GameCube and Wii: an interrupt or a deadline has to be looked at.
+    pub const EVENT: u32 = 5;
 }
 /// Fixed code and constants at the start of the code memory.
-mod pool {
+pub(crate) mod pool {
     pub const START: usize = 0;
     pub const MISS: usize = 16;
     pub const LEAVE: usize = 32;
@@ -71,7 +75,10 @@ mod pool {
     pub const PACK16: usize = 304;
     const BOUNDS: usize = 320;
     const SCALES: usize = BOUNDS + 16 * 16;
-    pub const END: usize = SCALES + 65 * 32;
+    /// GameCube and Wii: a jump outside of the first bank, and the call for a burst.
+    pub const FAR: usize = SCALES + 65 * 32;
+    pub const BURST: usize = FAR + 96;
+    pub const END: usize = BURST + 384;
     /// End of the range of a quantized type from 4 to 7.
     pub const fn bound(ty: u32, high: bool, single: bool) -> usize {
         BOUNDS + ((ty as usize - 4) * 4 + (high as usize) * 2 + single as usize) * 16
@@ -117,6 +124,8 @@ pub struct Jit {
     retired: HashMap<u32, Vec<usize>>,
     /// Changes of a quantization register seen by a trace.
     stale: HashMap<u32, u8>,
+    /// Entry points of short traces for the end of a run, or how often one was missing.
+    brief: HashMap<u32, Result<u32, u8>>,
     pages: Vec<bool>,
     /// The last interpreted instruction.
     pub pc: u32,
@@ -128,7 +137,7 @@ pub struct Jit {
     pub stats: Stats,
 }
 
-fn supported() -> bool {
+pub(crate) fn supported() -> bool {
     use std::is_x86_feature_detected as has;
     // The layout of the reservation.
     let layout = |v: Option<u32>| {
@@ -156,6 +165,52 @@ fn supported() -> bool {
         && has!("lzcnt")
 }
 
+/// Runs native code from `entry` on until it is left, with `left` cycles before `end`.
+/// Returns the reason.
+pub(crate) fn call(
+    asm: &Asm,
+    cpu: &mut Cpu,
+    memory: *mut u8,
+    end: u64,
+    left: i64,
+    entry: usize,
+) -> u32 {
+    let n = &mut cpu.native;
+    // One byte for each field, the first field first.
+    let mut cr = u64::from(cpu.cr);
+    cr = (cr | cr << 16) & 0x0000_ffff_0000_ffff;
+    cr = (cr | cr << 8) & 0x00ff_00ff_00ff_00ff;
+    cr = (cr | cr << 4) & 0x0f0f_0f0f_0f0f_0f0f;
+    n.cr[..8].copy_from_slice(&cr.to_be_bytes());
+    n.cr[8] = (cpu.fpscr >> 12 & 15) as u8;
+    n.ca = (cpu.xer & CA != 0) as u8;
+    n.so = (cpu.xer >> 31) as u8;
+    n.end = end;
+    n.spr = cpu.spr.as_ptr() as usize;
+    let cpu: *mut Cpu = cpu;
+    // SAFETY: the code was written for this CPU structure and memory. It keeps to
+    // both and to the calling convention.
+    let why = unsafe {
+        let enter: Enter = std::mem::transmute(asm.base().add(pool::ENTER));
+        enter(
+            cpu.cast::<u8>().add(BIAS),
+            memory,
+            left,
+            asm.base().add(entry),
+        )
+    };
+    // SAFETY: native code has ended.
+    let cpu = unsafe { &mut *cpu };
+    let n = &cpu.native;
+    let mut cr = u64::from_be_bytes(n.cr[..8].try_into().unwrap());
+    cr = (cr | cr >> 4) & 0x00ff_00ff_00ff_00ff;
+    cr = (cr | cr >> 8) & 0x0000_ffff_0000_ffff;
+    cpu.cr = (cr | cr >> 16) as u32;
+    cpu.fpscr = cpu.fpscr & !0xf000 | u32::from(n.cr[8]) << 12;
+    cpu.xer = cpu.xer & !CA | u32::from(n.ca) << 29;
+    why
+}
+
 impl Jit {
     /// For code below `limit`. None on processors without the needed instructions.
     pub fn new(limit: u32) -> Option<Self> {
@@ -179,6 +234,7 @@ impl Jit {
             links: HashMap::new(),
             retired: HashMap::new(),
             stale: HashMap::new(),
+            brief: HashMap::new(),
             pages: vec![false; len / 1024],
             pc: 0,
             warm: WARM,
@@ -187,7 +243,7 @@ impl Jit {
             stats: Stats::default(),
         })
     }
-    fn fixed(asm: &mut Asm) {
+    pub(crate) fn fixed(asm: &mut Asm) {
         let left = native(offset_of!(Native, left));
         asm.store(pc_slot(), RAX);
         asm.jmp_to(pool::MISS);
@@ -255,7 +311,10 @@ impl Jit {
         for exponent in -32i32..=32 {
             Self::constant(asm, 2f64.powi(exponent))
         }
-        assert_eq!(asm.pos, pool::END);
+        assert_eq!(asm.pos, pool::FAR);
+        while asm.pos < pool::END {
+            asm.put(0xcc)
+        }
     }
     /// As doubles and as singles.
     fn constant(asm: &mut Asm, v: f64) {
@@ -277,6 +336,7 @@ impl Jit {
         self.links.clear();
         self.retired.clear();
         self.stale.clear();
+        self.brief.clear();
         self.asm.pos = pool::END;
         self.cold = COLD;
         self.stats.clears += 1;
@@ -300,7 +360,7 @@ impl Jit {
     /// Executes code on the active core until the time `end`, a call of the system or
     /// anything else that needs the caller. `branch` tells that the last instruction
     /// was a jump or call.
-    pub fn run(&mut self, cpu: &mut Cpu, mem: &mut Memory, end: u64, branch: bool) {
+    pub(super) fn run(&mut self, cpu: &mut Cpu, mem: &mut Memory, end: u64, branch: bool) {
         let from = mem.cycles;
         let start = self.timed.then(std::time::Instant::now);
         self.execute(cpu, mem, end, branch);
@@ -311,6 +371,8 @@ impl Jit {
     }
     fn execute(&mut self, cpu: &mut Cpu, mem: &mut Memory, end: u64, branch: bool) {
         let mut head = branch;
+        // The rest of the cycles is too short for a usual trace.
+        let mut tail = false;
         if self.whole != mem.whole() {
             // Shorter checks are possible, or they are no longer allowed.
             self.clear();
@@ -325,11 +387,19 @@ impl Jit {
             if pc & 3 != 0 || pc < LOWEST || at >= self.table.len() {
                 return;
             }
-            let entry = self.table[at] as usize;
+            let mut entry = self.table[at] as usize;
+            // The instruction is one that only the interpreter knows. Behind it the code
+            // can go on.
+            let mut single = false;
+            // The number of cycles is part of the first instruction.
+            let left = end - mem.cycles;
+            let fits = |asm: &Asm, entry| left >= u64::from(asm.peek32(entry + 3));
+            tail |= entry != 0 && !fits(&self.asm, entry);
+            if tail && ready && (entry == 0 || !fits(&self.asm, entry)) {
+                entry = self.short(pc, cpu, mem);
+            }
             if entry != 0 && ready {
-                // The number of cycles is part of the first instruction.
-                let need = self.asm.peek32(entry + 3);
-                if end - mem.cycles >= u64::from(need) {
+                if fits(&self.asm, entry) {
                     let why = self.enter(cpu, mem, end, entry);
                     self.stats.entries += 1;
                     self.stats.reasons[why as usize] += 1;
@@ -339,6 +409,7 @@ impl Jit {
                             if mem.cycles >= end || at >= self.table.len() || cpu.pc < LOWEST {
                                 return;
                             }
+                            single = true;
                         }
                         reason::IDLE => {
                             let left = end - mem.cycles;
@@ -359,13 +430,20 @@ impl Jit {
                         }
                     }
                 }
-            } else if head && ready {
+            } else if head && ready && !tail {
                 let heat = &mut self.heat[at];
                 if *heat < self.warm {
                     *heat += 1;
                 } else if *heat != NEVER {
-                    self.translate(pc, cpu, mem);
+                    let entry = self.translate(pc, trace::MAX, cpu, mem);
+                    if entry != 0 {
+                        self.enlist(pc, entry);
+                    } else {
+                        self.heat[at] = NEVER;
+                    }
                     continue;
+                } else {
+                    single = true;
                 }
             }
             // One instruction for the interpreter.
@@ -381,8 +459,8 @@ impl Jit {
             }
             mem.cycles += 1;
             self.stats.interpreted += 1;
-            head = trace::is_branch(w);
-            if head {
+            head = single || trace::is_branch(w);
+            if trace::is_branch(w) {
                 let bias = &mut self.bias[pc as usize / 4];
                 *bias = if cpu.pc != pc.wrapping_add(4) {
                     bias.saturating_add(1)
@@ -396,42 +474,10 @@ impl Jit {
         }
     }
     fn enter(&mut self, cpu: &mut Cpu, mem: &mut Memory, end: u64, entry: usize) -> u32 {
-        let n = &mut cpu.native;
-        // One byte for each field, the first field first.
-        let mut cr = u64::from(cpu.cr);
-        cr = (cr | cr << 16) & 0x0000_ffff_0000_ffff;
-        cr = (cr | cr << 8) & 0x00ff_00ff_00ff_00ff;
-        cr = (cr | cr << 4) & 0x0f0f_0f0f_0f0f_0f0f;
-        n.cr[..8].copy_from_slice(&cr.to_be_bytes());
-        n.cr[8] = (cpu.fpscr >> 12 & 15) as u8;
-        n.ca = (cpu.xer & CA != 0) as u8;
-        n.so = (cpu.xer >> 31) as u8;
-        n.end = end;
-        n.table = self.table.as_ptr() as usize;
-        n.spr = cpu.spr.as_ptr() as usize;
+        cpu.native.table = self.table.as_ptr() as usize;
         let left = (end - mem.cycles) as i64;
-        let cpu: *mut Cpu = cpu;
-        // SAFETY: the code was written by this object for this CPU structure and
-        // memory. It keeps to both and to the calling convention.
-        let why = unsafe {
-            let enter: Enter = std::mem::transmute(self.asm.base().add(pool::ENTER));
-            enter(
-                cpu.cast::<u8>().add(BIAS),
-                mem.base(),
-                left,
-                self.asm.base().add(entry),
-            )
-        };
-        // SAFETY: native code has ended.
-        let cpu = unsafe { &mut *cpu };
-        let n = &cpu.native;
-        mem.cycles = end - n.left as u64;
-        let mut cr = u64::from_be_bytes(n.cr[..8].try_into().unwrap());
-        cr = (cr | cr >> 4) & 0x00ff_00ff_00ff_00ff;
-        cr = (cr | cr >> 8) & 0x0000_ffff_0000_ffff;
-        cpu.cr = (cr | cr >> 16) as u32;
-        cpu.fpscr = cpu.fpscr & !0xf000 | u32::from(n.cr[8]) << 12;
-        cpu.xer = cpu.xer & !CA | u32::from(n.ca) << 29;
+        let why = call(&self.asm, cpu, mem.base(), end, left, entry);
+        mem.cycles = end - cpu.native.left as u64;
         why
     }
     /// The trace at this address was made for other quantization registers.
@@ -449,20 +495,33 @@ impl Jit {
         let n = self.stale.entry(head).or_default();
         *n = n.saturating_add(1);
     }
-    fn translate(&mut self, head: u32, cpu: &Cpu, mem: &mut Memory) {
+    /// A trace that is much shorter than usual, or 0.
+    fn short(&mut self, pc: u32, cpu: &Cpu, mem: &mut Memory) -> usize {
+        match self.brief.entry(pc).or_insert(Err(0)) {
+            Ok(entry) => return *entry as usize,
+            Err(n) if *n < self.warm => {
+                *n += 1;
+                return 0;
+            }
+            Err(_) => {}
+        }
+        let entry = self.translate(pc, BRIEF, cpu, mem);
+        self.brief.insert(pc, Ok(entry as u32));
+        entry
+    }
+    /// Translates code and returns its entry point, or 0 if the interpreter has to go on.
+    fn translate(&mut self, head: u32, max: usize, cpu: &Cpu, mem: &mut Memory) -> usize {
         let start = std::time::Instant::now();
         if self.asm.pos + RESERVE > COLD || self.cold + RESERVE > SPACE {
             self.clear();
         }
         if !self.asm.ready(self.asm.pos, RESERVE) || !self.asm.ready(self.cold, RESERVE) {
-            // The interpreter goes on.
-            self.heat[head as usize / 4] = NEVER;
-            return;
+            return 0;
         }
         let len = self.table.len();
         let trace = trace::discover(
             head,
-            trace::MAX,
+            max,
             |pc| (pc >= LOWEST && (pc as usize) < len * 4).then(|| super::user_form(mem.word(pc))),
             |pc| self.bias[pc as usize / 4],
             // The target of a jump may be outside of the code.
@@ -472,20 +531,34 @@ impl Jit {
         let entry = self.asm.pos;
         let gqr = std::array::from_fn(|i| cpu.spr[912 + i]);
         let whole = self.whole;
-        let mut emit = Emit::new(&mut self.asm, &self.table, &trace, gqr);
+        let mut emit = Emit::new(&mut self.asm, &self.table, &trace, gqr, Kind::Espresso);
         emit.whole = whole;
-        // Too many changes: leave quantized transfers to the interpreter.
-        emit.quantize = self.stale.get(&head).is_none_or(|n| *n < 32);
+        // Too many changes: leave quantized transfers to the interpreter. Short traces are
+        // not made again.
+        emit.quantize = max == trace::MAX && self.stale.get(&head).is_none_or(|n| *n < 32);
         let Some(out) = emit.run(self.cold) else {
-            self.heat[head as usize / 4] = NEVER;
-            return;
+            return 0;
         };
         self.cold = out.cold;
-        self.table[head as usize / 4] = entry as u32;
-        self.heads.push(head);
         for (pc, at) in out.links {
             self.links.entry(pc).or_default().push(at);
         }
+        if max == trace::MAX {
+            self.loops[head as usize / 4] = out.looped;
+        }
+        for ins in &trace.ins {
+            self.pages[ins.pc as usize >> 12] = true;
+        }
+        self.stats.traces += 1;
+        self.stats.translated += trace.ins.len() as u64;
+        self.stats.bytes = [self.asm.pos, self.cold - COLD];
+        self.stats.time += start.elapsed();
+        entry
+    }
+    /// From now on everything that goes to this address takes the new trace.
+    fn enlist(&mut self, head: u32, entry: usize) {
+        self.table[head as usize / 4] = entry as u32;
+        self.heads.push(head);
         for at in self.links.remove(&head).unwrap_or_default() {
             self.asm.link(at, entry);
         }
@@ -494,13 +567,5 @@ impl Jit {
             self.asm.jmp_to(entry);
             self.asm.pos = pos;
         }
-        self.loops[head as usize / 4] = out.looped;
-        for ins in &trace.ins {
-            self.pages[ins.pc as usize >> 12] = true;
-        }
-        self.stats.traces += 1;
-        self.stats.translated += trace.ins.len() as u64;
-        self.stats.bytes = [self.asm.pos, self.cold - COLD];
-        self.stats.time += start.elapsed();
     }
 }

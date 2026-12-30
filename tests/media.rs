@@ -298,10 +298,11 @@ fn wii_dol_mem2_display_and_plain_disc() {
     iso[0x5c000] = 1;
     put(&mut iso, 0x5c008, 1);
     // A second DOL opens /dev/di and asks for a word-addressed read of the
-    // file table into MEM2 through the Broadway IPC registers.
+    // file table into MEM2 through the Broadway IPC registers. The drive takes its time,
+    // so the last instructions look again and again.
     let code = [
         0x3c60cd00, 0x38805000, 0x90830000, 0x38a00001, 0x90a30004, 0x38a00006, 0x90a30004,
-        0x38805020, 0x90830000, 0x38a00001, 0x90a30004, 0x3c809000, 0x80c42008, 0x48000000,
+        0x38805020, 0x90830000, 0x38a00001, 0x90a30004, 0x3c809000, 0x80c42008, 0x4bfffffc,
     ];
     let mut io = vec![0; 0x300];
     put(&mut io, 0, 0x100);

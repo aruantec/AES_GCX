@@ -957,6 +957,66 @@ mod tests {
     }
 
     #[test]
+    fn windows_show_the_surface_itself() {
+        use crate::cpu::CpuBus;
+        use crate::wiiu::memory::{BLOCK, WINDOWS};
+        let mut m = Memory::new();
+        for (format, _) in FORMATS.into_iter().chain([(BC1, 8)]) {
+            for (tile, level) in [(1, 0), (TILE_1D, 1), (TILE_2D, 0), (TILE_2D, 1)] {
+                create(&mut m, AT, [5, 100, 40, 3, 2], format, tile, 2);
+                let mut data = paint(&mut m, AT, level, 1);
+                let plane = Plane::read(&mut m, AT, level, 1).unwrap();
+                let (row, stride) = (plane.row(), plane.row() + 24);
+                let at = WINDOWS.0 + BLOCK as u32;
+                m.open_window(at, plane, stride).unwrap();
+                assert!(m.open_window(at, plane, stride).is_err());
+                let place = |x: usize, y: usize| at + (y * stride + x) as u32;
+                for i in 0..300 {
+                    for n in [1, 2, 4] {
+                        let (x, y) = (i * 13 % (row - n), i * 7 % plane.height);
+                        let bytes = data[y * row + x..][..n].iter();
+                        let expected = bytes.fold(0, |v, b| v << 8 | u32::from(*b));
+                        assert_eq!(
+                            m.read(place(x, y), n),
+                            expected,
+                            "{format:x} {tile} {i} {n}"
+                        );
+                    }
+                }
+                assert_eq!(m.word(place(row, 0)), 0);
+                // A write is in the surface at once and leaves the rest alone.
+                m.write(place(3, 1), 4, 0x1234_5678);
+                data[row + 3..][..4].copy_from_slice(&[0x12, 0x34, 0x56, 0x78]);
+                assert!(load(&mut m, AT, level, 1).unwrap().data == data);
+                // The system and many accesses get a copy, which goes back later.
+                if tile == 1 {
+                    for _ in 0..5000 {
+                        assert_eq!(m.word(place(3, 1)), 0x1234_5678);
+                    }
+                }
+                let all = m.view(at, stride * plane.height).unwrap();
+                for (a, b) in all.chunks_exact(stride).zip(data.chunks_exact(row)) {
+                    assert!(a[..row] == *b);
+                }
+                m.write(place(5, 2), 1, 0xab);
+                data[2 * row + 5] = 0xab;
+                assert_eq!(m.read(place(5, 2), 1), 0xab);
+                m.settle_windows().unwrap();
+                assert!(load(&mut m, AT, level, 1).unwrap().data == data);
+                m.put(place(0, 3), &[7; 4]).unwrap();
+                data[3 * row..][..4].fill(7);
+                assert_eq!(m.fault, None);
+                assert_eq!(m.close_window(at), Ok(true));
+                assert_eq!(m.close_window(at), Ok(false));
+                assert!(load(&mut m, AT, level, 1).unwrap().data == data);
+                m.word(at);
+                assert_eq!(m.fault.take(), Some(at));
+                assert!(m.view(at, 4).is_err());
+            }
+        }
+    }
+
+    #[test]
     fn copies_levels_and_slices() {
         let mut m = Memory::new();
         let to = AT + 0x100;

@@ -18,7 +18,6 @@
 //!   offset 0x8000. Present blocks follow in logical order from offset 0x8000.
 
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 /// Length of the disc header returned by [`WiiDisc::header`].
@@ -342,9 +341,7 @@ impl Parts {
                 .ok_or("container offset not found")?;
             let within = pos - part.start;
             let n = (part.len - within).min((out.len() - done) as u64) as usize;
-            part.file
-                .seek(SeekFrom::Start(within))
-                .and_then(|_| part.file.read_exact(&mut out[done..done + n]))
+            crate::reader::read_at(&part.file, within, &mut out[done..done + n])
                 .map_err(|e| format!("{}: {e}", part.path.display()))?;
             done += n;
         }

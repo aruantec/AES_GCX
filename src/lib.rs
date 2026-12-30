@@ -17,11 +17,6 @@ pub use wii_disc::{Container as WiiContainer, WiiDisc};
 /// Number of Wii common key candidates in `source`: 16 raw bytes, or text
 /// where every standalone 32-hex-digit token outside '#' comments counts.
 /// Lets a host validate a typed key or key file before loading.
-/// GCX_NATIVE_MEM1_ONLY: keep native transfers to MEM1 (A/B diagnostics).
-fn native_mem1_only() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("GCX_NATIVE_MEM1_ONLY").is_some())
-}
 pub fn wii_key_candidates(source: &[u8]) -> usize {
     wii::key_candidates(source).len()
 }
@@ -30,16 +25,26 @@ mod font;
 #[cfg(feature = "host-gpu")]
 mod gpu;
 mod gx;
+#[cfg(feature = "host-gpu")]
+mod library;
 mod material;
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod placement;
 mod present;
 pub use present::{Deinterlace, PresentOpts};
-mod mixer;
 #[cfg(all(feature = "dynarec", target_arch = "x86_64"))]
-mod native;
+mod gekko;
+mod mixer;
+mod reader;
+#[cfg(all(test, feature = "host-gpu", feature = "dynarec"))]
+mod paint_tests;
 #[cfg(feature = "host-gpu")]
 mod raster;
+#[cfg_attr(
+    not(all(feature = "dynarec", target_arch = "x86_64")),
+    allow(dead_code)
+)]
+mod space;
 mod state;
 #[cfg(test)]
 mod tests;
@@ -71,7 +76,7 @@ pub mod buttons {
     pub const HOME: u16 = 0x4000;
     /// While held, the C stick tilts the remote instead of pointing with it.
     pub const TILT: u16 = 0x8000;
-    /// C button of the Nunchuk.
+    /// C button of the Nunchuk. Shakes a Wii Remote without one.
     pub const C: u16 = 128;
 }
 /// Sticks are centered at 128. Triggers range from 0 to 255.
@@ -119,8 +124,13 @@ pub struct Profile {
     pub upload_bytes: u64,
     pub hardware_triangles: u64,
     pub xf_triangles: u64,
-    pub bus_stores: u64,
     pub dispatches: u64,
+    /// Translations that were made and thrown away.
+    pub traces: u64,
+    pub retired: u64,
+    /// Why translated code was left: no translation, the interpreter, the time, idle
+    /// loops, quantization registers, events.
+    pub exits: [u64; 6],
     pub native_instructions: u64,
     pub interpreted: u64,
     pub idle_cycles: u64,
@@ -133,17 +143,23 @@ struct State {
     frames: u64,
     next_line: u64,
 }
+fn unsupported(pc: u32, w: u32) -> String {
+    let (primary, extended) = (w >> 26, w >> 1 & 1023);
+    format!("Unsupported instruction at {pc:08x} (primary {primary}, extended {extended})")
+}
 pub struct GameCube {
     display: video::Presentation,
     state: State,
     identity: u32,
     title: String,
+    /// The list of the shaders of this game.
+    shaders: Option<std::path::PathBuf>,
     profile: Profile,
     #[cfg(all(windows, target_arch = "x86_64"))]
     preferred: usize,
     op_counts: Option<Box<[u64; 1088]>>,
     #[cfg(all(feature = "dynarec", target_arch = "x86_64"))]
-    cache: native::Cache,
+    cache: gekko::Cache,
 }
 impl Default for GameCube {
     fn default() -> Self {
@@ -163,12 +179,13 @@ impl GameCube {
             },
             identity: 0,
             title: String::new(),
+            shaders: None,
             profile: Profile::default(),
             #[cfg(all(windows, target_arch = "x86_64"))]
             preferred: placement::detect(),
             op_counts: None,
             #[cfg(all(feature = "dynarec", target_arch = "x86_64"))]
-            cache: native::Cache::new(),
+            cache: gekko::Cache::new(),
         }
     }
     pub fn set_dynarec(&mut self, enabled: bool) -> bool {
@@ -181,6 +198,20 @@ impl GameCube {
         {
             let _ = enabled;
             false
+        }
+    }
+    /// A folder where the core may list the shaders of each game, settings of the
+    /// graphics chip only. They then compile ahead of their first use in later sessions.
+    /// Deleting the lists is harmless.
+    pub fn set_cache_dir(&mut self, dir: impl AsRef<std::path::Path>) {
+        let name = format!("{:08x}.shapes", self.identity);
+        self.shaders = Some(dir.as_ref().join(name));
+        self.prepare_shaders()
+    }
+    fn prepare_shaders(&mut self) {
+        #[cfg(feature = "host-gpu")]
+        if let (Some(list), Some(painter)) = (&self.shaders, &mut self.state.bus.gx.painter) {
+            painter.precompile(list)
         }
     }
     pub fn title(&self) -> &str {
@@ -231,6 +262,12 @@ impl GameCube {
                 self.profile.xf_triangles = std::mem::take(&mut xf.total);
             }
         }
+        #[cfg(feature = "host-gpu")]
+        if let Some(p) = &mut self.state.bus.gx.painter {
+            self.profile.gpu_wait_ns = std::mem::take(&mut p.wait_ns);
+            self.profile.readback_bytes = std::mem::take(&mut p.readback_bytes);
+            self.profile.upload_bytes = std::mem::take(&mut p.upload_bytes);
+        }
         std::mem::take(&mut self.profile)
     }
     /// Execute to the next field boundary or report an instruction fault.
@@ -240,11 +277,22 @@ impl GameCube {
     }
     pub fn run_cycles(&mut self, n: u64) -> Result<(), String> {
         let result = self.advance(n);
-        // Nothing outside observes RAM with queued EFB copies.
+        self.state.bus.catch_up();
+        // Nothing outside observes RAM with queued EFB copies or commands.
+        self.state.bus.drain();
         self.state.bus.settle(true);
         result
     }
     fn advance(&mut self, n: u64) -> Result<(), String> {
+        let result = self.dispatch(n);
+        // Lines without any effect may have passed since the last stop.
+        let State { bus, next_line, .. } = &mut self.state;
+        bus.catch_up();
+        let step = bus.field_cycles() / bus.lines();
+        *next_line += bus.cycles.saturating_sub(*next_line).div_ceil(step) * step;
+        result
+    }
+    fn dispatch(&mut self, n: u64) -> Result<(), String> {
         let mark = Instant::now();
         #[cfg(all(windows, target_arch = "x86_64"))]
         let _placement = if n >= 1_000_000 {
@@ -259,6 +307,13 @@ impl GameCube {
             frames,
             next_line,
         } = &mut self.state;
+        #[cfg(all(feature = "dynarec", target_arch = "x86_64"))]
+        let native = self.cache.ready(bus);
+        let _watch = space::Watch::new(bus.space.as_ref());
+        #[cfg(feature = "host-gpu")]
+        if let Some(p) = &mut bus.gx.painter {
+            p.attach(bus.space.as_ref())
+        }
         let end = bus
             .cycles
             .checked_add(n)
@@ -268,17 +323,29 @@ impl GameCube {
         let step = field / bus.lines();
         while bus.cycles < end {
             if bus.cycles >= *next_line {
-                bus.scan(bus.cycles % field / step);
-                *next_line = bus.cycles + step;
+                // Lines without any effect may have passed.
+                *next_line += (bus.cycles - *next_line) / step * step;
+                if bus.cycles == *next_line {
+                    bus.scan(bus.cycles % field / step);
+                }
+                *next_line += step;
             }
             let tick = (bus.cycles | 255) + 1;
             bus.deadline = end.min(*next_line).min(tick);
             #[cfg(all(feature = "dynarec", target_arch = "x86_64"))]
-            if self.cache.enabled {
+            if native {
                 // Only skip service ticks with no externally visible event.
                 // Writes to device registers shorten the current deadline.
-                let last_tick = end.min(*next_line) & !255;
-                bus.deadline = bus.deadline.max(last_tick.min(bus.poll_limit()));
+                let line = *next_line % field / step;
+                let skip = if line == 0 {
+                    0
+                } else {
+                    bus.next_scan(line) - line
+                };
+                let last = end.min(*next_line + skip * step);
+                // The end of a run is no tick, and neither is a line.
+                let limit = bus.poll_limit();
+                bus.deadline = bus.deadline.max(if last <= limit { last } else { limit });
             }
             'dispatch: while bus.cycles < bus.deadline {
                 let stop = bus.deadline;
@@ -295,130 +362,33 @@ impl GameCube {
                 } else {
                     stop
                 };
-                // Native blocks cannot change interrupt enables, the decrementer
-                // or any device. Recheck deadlines only at the first side exit.
-                #[allow(clippy::never_loop)]
-                let (pc, w) = loop {
-                    let pc = cpu.pc;
-                    // A boot ROM machine stops when it calls the apploader's
-                    // close function or jumps to the game.
-                    if bus.apploader_entry == Some(pc) {
-                        bus.apploader_close = Some(cpu.gpr[5]);
+                let pc = cpu.pc;
+                // A boot ROM machine stops when it calls the apploader's
+                // close function or jumps to the game.
+                if bus.apploader_entry == Some(pc) {
+                    bus.apploader_close = Some(cpu.gpr[5]);
+                }
+                if bus.handoff_pc == Some(pc) || bus.close_function() == Some(pc) {
+                    bus.apploader_requested = true;
+                    return Ok(());
+                }
+                #[cfg(all(feature = "dynarec", target_arch = "x86_64"))]
+                if native && let Some(core) = self.cache.core() {
+                    match core.run(cpu, bus, until, &mut self.op_counts) {
+                        Ok(true) => continue 'dispatch,
+                        Ok(false) => {}
+                        Err((pc, w)) => return Err(unsupported(pc, w)),
                     }
-                    let close = bus.apploader_close.and_then(|p| {
-                        let at = (p & 0x01ff_ffff) as usize;
-                        let b = bus.ram.get(at..at + 4)?;
-                        Some(u32::from_be_bytes(b.try_into().unwrap()))
-                    });
-                    if bus.handoff_pc == Some(pc) || close.is_some_and(|c| c != 0 && c == pc) {
-                        bus.apploader_requested = true;
-                        bus.catch_up();
-                        return Ok(());
-                    }
-                    let p = (pc & 0x3fffffff) as usize;
-                    if p + 4 > RAM || pc >> 30 == 1 || pc & 3 != 0 {
-                        if pc & 3 == 0
-                            && ((pc >= 0xfff0_0000 && bus.ipl.is_some())
-                                || bus.mem2_offset(pc, 4).is_some())
-                        {
-                            break (pc, bus.read(pc, 4));
-                        }
-                        bus.catch_up();
-                        return Err(format!("Invalid instruction address {pc:08x}"));
-                    }
-                    #[cfg(all(feature = "dynarec", target_arch = "x86_64"))]
-                    {
-                        cpu.native_entry = bus.cycles;
-                        cpu.native_until = until;
-                        let ram = bus.ram.as_mut_ptr() as i64;
-                        cpu.locked_delta = bus.locked.as_mut_ptr() as i64 - ram;
-                        (cpu.mem2_delta, cpu.mem2_size) = match bus.wii.as_deref_mut() {
-                            Some(w) if !native_mem1_only() => {
-                                (w.mem2.as_mut_ptr() as i64 - ram, w.mem2.len() as u32)
-                            }
-                            _ => (0, 0),
-                        };
-                        let exit = self.cache.run(cpu, bus, p, (until - bus.cycles) as u32);
-                        if exit != 0 {
-                            let n = (exit & !native::BUS_EXIT) as u64;
-                            self.profile.dispatches += 1;
-                            bus.cycles += n;
-                            let skipped = std::mem::take(&mut self.cache.skipped);
-                            self.profile.idle_cycles += skipped;
-                            self.profile.native_instructions += n - skipped;
-                            self.profile.bus_stores += std::mem::take(&mut cpu.gather_stores);
-                            if exit & native::BUS_EXIT != 0 {
-                                let at = (cpu.pc & 0x3fffffff) as usize;
-                                let word =
-                                    u32::from_be_bytes(bus.ram[at..at + 4].try_into().unwrap());
-                                // The entry guard checked MSR[FP] for the first
-                                // instruction. Recheck it for any following FP
-                                // stores and refetch after each bus side effect.
-                                if matches!(word >> 26, 36 | 38 | 44 | 52 | 60) {
-                                    let mut store = word;
-                                    let mut first = true;
-                                    loop {
-                                        let op = store >> 26;
-                                        let a = (store >> 16 & 31) as usize;
-                                        let base = if a == 0 { 0 } else { cpu.gpr[a] };
-                                        let displacement = if op == 60 {
-                                            (store << 20) as i32 >> 20
-                                        } else {
-                                            store as i16 as i32
-                                        };
-                                        let addr = base.wrapping_add_signed(displacement);
-                                        if !first && addr & 0x3fffffe0 != 0xc008000 {
-                                            break;
-                                        }
-                                        cpu.pc = cpu.pc.wrapping_add(4);
-                                        if op == 60 {
-                                            cpu.quantized(store, addr, bus);
-                                        } else {
-                                            cpu.transfer(
-                                                op,
-                                                (store >> 21 & 31) as usize,
-                                                a,
-                                                addr,
-                                                bus,
-                                            );
-                                        }
-                                        self.profile.bus_stores += 1;
-                                        self.profile.interpreted += 1;
-                                        bus.cycles += 1;
-                                        if bus.cycles >= until.min(bus.deadline)
-                                            || bus.irq && cpu.msr & 0x8000 != 0
-                                        {
-                                            break;
-                                        }
-                                        let p = (cpu.pc & 0x3fffffff) as usize;
-                                        let Some(bytes) = bus.ram.get(p..p + 4) else {
-                                            break;
-                                        };
-                                        store = u32::from_be_bytes(bytes.try_into().unwrap());
-                                        let next = store >> 26;
-                                        if !matches!(next, 36 | 38 | 44 | 52 | 60)
-                                            || next >= 52 && cpu.msr & 0x2000 == 0
-                                            || next == 60 && !cpu.facilities_enabled(store)
-                                        {
-                                            break;
-                                        }
-                                        first = false;
-                                    }
-                                    continue 'dispatch;
-                                }
-                                break (cpu.pc, word);
-                            }
-                            if bus.cycles == until {
-                                continue 'dispatch;
-                            }
-                            continue;
-                        }
-                    }
-                    break (
-                        pc,
-                        u32::from_be_bytes(bus.ram[p..p + 4].try_into().unwrap()),
-                    );
-                };
+                }
+                let p = (pc & 0x3fffffff) as usize;
+                let readable = pc & 3 == 0
+                    && (p + 4 <= RAM && pc >> 30 != 1
+                        || pc >= 0xfff0_0000 && bus.ipl.is_some()
+                        || bus.mem2_offset(pc, 4).is_some());
+                if !readable {
+                    return Err(format!("Invalid instruction address {pc:08x}"));
+                }
+                let w = bus.read(pc, 4);
                 if w == 0x48000000 {
                     self.profile.idle_cycles += until - bus.cycles;
                     bus.cycles = until;
@@ -435,34 +405,46 @@ impl GameCube {
                 }
                 if !cpu.execute(w, bus) {
                     cpu.pc = pc;
-                    bus.catch_up();
-                    return Err(format!(
-                        "Unsupported instruction at {pc:08x} (primary {}, extended {})",
-                        w >> 26,
-                        w >> 1 & 1023
-                    ));
+                    return Err(unsupported(pc, w));
                 }
                 bus.cycles += 1;
 
                 self.profile.interpreted += 1;
             }
-            if bus.cycles & 255 == 0 || bus.cycles == *next_line {
+            if bus.cycles & 255 == 0 || bus.cycles.is_multiple_of(step) {
                 bus.tick()
             }
             if bus.cycles % field == 0 {
-                #[cfg(all(feature = "dynarec", target_arch = "x86_64"))]
-                self.cache.pack();
+                bus.drain();
                 bus.settle(true);
-                self.display.prepare(video);
-                video.capture(bus);
+                let whole = self.display.prepare(video);
+                bus.field();
+                video.capture(bus, !whole);
                 *frames += 1;
                 self.profile.frames += 1
             }
         }
 
         #[cfg(feature = "host-gpu")]
-        if let Some(fault) = bus.gx.engine.as_ref().and_then(|e| e.fault.as_ref()) {
-            return Err(fault.clone());
+        {
+            let exact = bus.gx.engine.as_ref().and_then(|e| e.fault.as_ref());
+            let painter = bus.gx.painter.as_ref().and_then(|p| p.fault.as_ref());
+            if let Some(fault) = exact.or(painter) {
+                return Err(fault.clone());
+            }
+        }
+        #[cfg(all(feature = "dynarec", target_arch = "x86_64"))]
+        if let Some(core) = self.cache.core() {
+            let counts = std::mem::take(&mut core.counts);
+            self.profile.dispatches += counts.entries;
+            self.profile.native_instructions += counts.native;
+            self.profile.interpreted += counts.interpreted;
+            self.profile.idle_cycles += counts.idle;
+            self.profile.traces += counts.traces;
+            self.profile.retired += counts.killed;
+            for (sum, n) in self.profile.exits.iter_mut().zip(counts.reasons) {
+                *sum += n
+            }
         }
         self.profile.list_ns += std::mem::take(&mut bus.gx.lists_ns);
         self.profile.copy_ns += std::mem::take(&mut bus.gx.copy_ns);
@@ -475,12 +457,9 @@ impl GameCube {
     pub fn scale_shaders_ready(&self) -> bool {
         #[cfg(feature = "host-gpu")]
         {
-            self.state
-                .bus
-                .gx
-                .engine
-                .as_ref()
-                .is_some_and(|e| e.shaders_ready())
+            let gx = &self.state.bus.gx;
+            gx.engine.as_ref().is_some_and(|e| e.shaders_ready())
+                || gx.painter.as_ref().is_some_and(|p| p.shaders_ready())
         }
         #[cfg(not(feature = "host-gpu"))]
         {
@@ -490,7 +469,8 @@ impl GameCube {
     pub fn raster_ready(&self) -> bool {
         #[cfg(feature = "host-gpu")]
         {
-            self.state.bus.gx.engine.as_ref().is_some_and(|e| !e.failed)
+            let gx = &self.state.bus.gx;
+            gx.engine.as_ref().is_some_and(|e| !e.failed) || gx.painter.is_some()
         }
         #[cfg(not(feature = "host-gpu"))]
         {
@@ -503,6 +483,10 @@ impl GameCube {
         if let Some(renderer) = &self.state.bus.gx.engine {
             return renderer.elapsed_ns;
         }
+        #[cfg(feature = "host-gpu")]
+        if let Some(painter) = &self.state.bus.gx.painter {
+            return painter.elapsed_ns;
+        }
         0
     }
     /// Host time spent waiting for the GPU since the last `take_profile`. A
@@ -512,6 +496,10 @@ impl GameCube {
         if let Some(renderer) = &self.state.bus.gx.engine {
             return renderer.wait_ns;
         }
+        #[cfg(feature = "host-gpu")]
+        if let Some(painter) = &self.state.bus.gx.painter {
+            return painter.wait_ns;
+        }
         0
     }
     /// Number of submitted raster batches and triangles completed on the GPU.
@@ -519,6 +507,10 @@ impl GameCube {
         #[cfg(feature = "host-gpu")]
         if let Some(renderer) = &self.state.bus.gx.engine {
             return (renderer.batches, renderer.rendered);
+        }
+        #[cfg(feature = "host-gpu")]
+        if let Some(painter) = &self.state.bus.gx.painter {
+            return (painter.batches, painter.triangles);
         }
         (0, 0)
     }

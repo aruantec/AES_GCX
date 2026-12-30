@@ -58,6 +58,10 @@ pub(crate) struct Mixer {
     pub mixed: u64,
     pub active: u64,
     pub peak: u16,
+    /// Steps that the limiter of the Wii program still takes back up. At most ten blocks
+    /// of 3 ms, so a state does without.
+    #[serde(skip)]
+    pub limiter: u16,
 }
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Voice {
@@ -421,7 +425,7 @@ impl Mixer {
         self.inline = worker.is_none();
         worker
     }
-    pub fn ax(&mut self, ram: &mut Vec<u8>, aram: &Aram, pointer: u32, words: u16) {
+    pub fn ax(&mut self, ram: &mut crate::space::Ram, aram: &Aram, pointer: u32, words: u16) {
         if let Some(mut w) = self.worker() {
             w.ax(self, ram, aram, pointer, words);
             self.worker = Some(w)

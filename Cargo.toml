@@ -9,7 +9,7 @@ description = "GameCube, Wii and experimental Wii U core for AES"
 default = ["dynarec", "host-gpu", "dsp-worker"]
 dsp-worker = []
 host-gpu = ["dep:wgpu", "dep:pollster", "dep:bytemuck"]
-dynarec = ["dep:dynasmrt"]
+dynarec = []
 
 [dependencies]
 serde = { version = "1", features = ["derive", "rc"] }
@@ -20,9 +20,6 @@ png = "0.18"
 wgpu = { version = "30.0.1", optional = true }
 pollster = { version = "0.4", optional = true }
 bytemuck = { version = "1.25", optional = true }
-
-[target.'cfg(target_arch = "x86_64")'.dependencies]
-dynasmrt = { version = "5.1", optional = true }
 
 [target.'cfg(all(windows, target_arch = "x86_64"))'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_System_SystemInformation", "Win32_System_Threading"] }

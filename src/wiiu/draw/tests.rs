@@ -900,6 +900,65 @@ fn shows_pictures_without_the_processor() {
 
 #[test]
 #[ignore = "requires a GPU"]
+fn the_processor_reads_targets_through_a_window() {
+    let mut s = Scene::new();
+    let size = [64, 32];
+    let out = s.alloc(8);
+    for scale in [1, 2] {
+        s.app.set_scale(scale);
+        let (color, other) = (s.color(size), s.color(size));
+        for i in 0..8u8 {
+            s.target(color, 0, size);
+            s.clear(color, [0.; 4]);
+            s.quad([-1., -1., 1., 1.], 0., [f32::from(i) / 255., 0., 0., 1.]);
+            s.target(other, 0, size);
+            s.clear(other, [0.; 4]);
+            s.quad([-1., -1., 1., 1.], 0., RED);
+            s.quad([-1., -1., 1., 1.], 0., GREEN);
+            // The host copies the contents before if the last pictures needed them. It
+            // starts again after a state.
+            let front = s.app.process.video.host.front.as_ref().unwrap();
+            assert_eq!(front.images.ahead(), usize::from(i % 7 != 0), "{i}");
+            let mut right = [i, 0, 0, 255];
+            if i == 5 {
+                // These are not the last ones here.
+                s.target(color, 0, size);
+                s.quad([0., -1., 1., 1.], 0., GREEN);
+                right = [0, 255, 0, 255];
+            }
+            s.call(
+                "GX2AllocateTilingApertureEx",
+                &[color, 0, 0, 0, out, out + 4],
+            );
+            let read = |s: &mut Scene, at: u32, x: u32, y: u32| {
+                let pitch = s.app.process.mem.word(color + 0x3c);
+                s.app
+                    .process
+                    .mem
+                    .word(at + 4 * (y * pitch + x))
+                    .to_be_bytes()
+            };
+            let at = s.app.process.mem.word(out);
+            assert_eq!(read(&mut s, at, 3, 3), [i, 0, 0, 255], "{i}");
+            assert_eq!(read(&mut s, at, 60, 30), right, "{i}");
+            if i == 6 {
+                // A state has the window, too.
+                s.app.process.mem.set(at, 0x0102_0304);
+                let state = s.app.save_state().unwrap();
+                s.app.load_state(&state).unwrap();
+                assert_eq!(read(&mut s, at, 60, 30), right);
+                assert_eq!(read(&mut s, at, 0, 0), [1, 2, 3, 4]);
+            }
+            s.call("GX2FreeTilingAperture", &[at]);
+            s.call("GX2SwapScanBuffers", &[]);
+            assert_eq!(s.app.process.mem.fault, None);
+        }
+        assert_eq!(s.read(color, 0)[5], [7, 0, 0, 255]);
+    }
+}
+
+#[test]
+#[ignore = "requires a GPU"]
 fn draws_points_with_a_size_and_repeats_color_zero() {
     let mut s = Scene::new();
     let size = [32, 32];

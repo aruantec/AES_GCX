@@ -16,10 +16,14 @@
 //! - The overlay arena is empty whenever it is enabled.
 //! - The addresses below 0x50000000 are accessible as a whole. An application sees the
 //!   real limits by the bounds of its heaps.
-use super::marks::Marks;
+//! - The address of the windows to tiled surfaces is an own choice.
+use super::{marks::Marks, tiles::Plane};
 use crate::cpu::CpuBus;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de, ser::SerializeSeq};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering::Relaxed};
+use std::sync::{
+    Mutex, MutexGuard, PoisonError,
+    atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering::Relaxed},
+};
 
 /// Unit of saved memory.
 const PAGE: usize = 65536;
@@ -56,13 +60,17 @@ pub(super) const SHARED: Area = Area(0xf800_0000, 48 << 20);
 /// tells them from ordinary memory by it: 0x01300000, 0xe8000000 and 0xefe00000 are too low
 /// for it, this one works.
 pub(super) const LOCKED: Area = Area(0xffc0_0000, 1 << 20);
+/// Tiled surfaces as rows of elements. Every window has blocks of its own.
+pub(super) const WINDOWS: Area = Area(0xe800_0000, 64 << 20);
+/// After so many single accesses a window gets a copy of the surface.
+const SINGLE: u32 = 4096;
 
 /// The whole guest space and unused addresses on both sides.
 const SPACE: usize = (1u64 << 32) as usize;
 const GUARD: usize = 1 << 20;
 /// Size of a block and its logarithm.
 pub(super) const SHIFT: u32 = 20;
-const BLOCK: usize = 1 << SHIFT;
+pub(super) const BLOCK: usize = 1 << SHIFT;
 const BLOCKS: usize = 1 << (32 - SHIFT);
 /// Bits in the table: the block can be read or written, and it has memory.
 pub(super) const READ: u8 = 1;
@@ -151,6 +159,41 @@ mod host {
     pub unsafe fn release(_: *mut u8, _: usize) {}
 }
 
+/// An access to a window goes to the place in the surface, as on a console. With many of
+/// them and for the system the window gets memory with a copy instead. Its blocks have the
+/// bits READ and WRITE only then.
+struct Window {
+    at: u32,
+    len: usize,
+    /// Bytes from one row to the next.
+    stride: usize,
+    plane: Plane,
+    /// Single accesses so far.
+    count: u32,
+    /// READ with a copy and WRITE when that may have changed.
+    copy: u8,
+}
+impl Window {
+    fn contains(&self, p: u32, n: usize) -> bool {
+        Area(self.at, self.len as u32).contains(p, n)
+    }
+    fn blocks(&self) -> std::ops::Range<usize> {
+        let first = self.at as usize >> SHIFT;
+        first..first + self.len.div_ceil(BLOCK)
+    }
+    /// Address of a byte in the surface and the bytes from there to the end of the element.
+    /// There is none for the space behind a row.
+    fn place(&self, p: u32) -> Option<(u32, usize)> {
+        let at = (p - self.at) as usize;
+        let (y, x) = (at / self.stride, at % self.stride);
+        let (x, inner) = (x / self.plane.bytes, x % self.plane.bytes);
+        (x < self.plane.width && y < self.plane.height).then(|| {
+            let start = self.plane.place(x, y, 0);
+            (start + inner as u32, self.plane.bytes - inner)
+        })
+    }
+}
+
 struct Space(*mut u8);
 // SAFETY: the memory belongs to this object alone. Shared references only read the
 // contents. They change the table, whose entries are atomic, and add memory of zeros,
@@ -181,6 +224,8 @@ pub(super) struct Memory {
     pub fault: Option<u32>,
     /// What the renderer has to look at again. Not saved.
     pub marks: Marks,
+    /// Not saved. The part for graphics opens them again.
+    windows: Mutex<Vec<Window>>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -220,6 +265,7 @@ impl Memory {
             cycles: 0,
             fault: None,
             marks: Marks::new(1 << 32),
+            windows: Mutex::default(),
         })
     }
     #[cfg(test)]
@@ -231,7 +277,7 @@ impl Memory {
     #[inline]
     pub fn range(p: u32, n: usize) -> bool {
         Self::main(p, n)
-            || [MEM1, BUCKET, OVERLAY, SHARED, LOCKED]
+            || [MEM1, BUCKET, OVERLAY, SHARED, LOCKED, WINDOWS]
                 .iter()
                 .any(|a| a.contains(p, n))
     }
@@ -246,6 +292,7 @@ impl Memory {
         Self::range(p, n)
             && !(OVERLAY.contains(p, n) && !self.overlay)
             && !(SHARED.contains(p, n) && write)
+            && (!WINDOWS.contains(p, n) || self.opened().iter().any(|w| w.contains(p, n)))
     }
     /// Host address of guest address 0. An access behind it has to be checked before
     /// with `whole` or with the table of blocks at this address.
@@ -277,13 +324,18 @@ impl Memory {
     /// Checks an access and gives the addresses memory.
     #[inline]
     fn reach(&self, p: u32, n: usize, write: bool) -> bool {
+        self.ready(p, n, write) || self.find(p, n, write)
+    }
+    /// The access is possible without anything else.
+    #[inline]
+    fn ready(&self, p: u32, n: usize, write: bool) -> bool {
         if self.whole() && Self::main(p, n) {
             return true;
         }
         let entry = self.table()[p as usize >> SHIFT].load(Relaxed);
         let bit = if write { WRITE } else { READ };
         let inside = n <= BLOCK - (p as usize & (BLOCK - 1));
-        entry & bit != 0 && inside || self.find(p, n, write)
+        entry & bit != 0 && inside
     }
     #[inline(never)]
     fn find(&self, p: u32, n: usize, write: bool) -> bool {
@@ -292,6 +344,9 @@ impl Memory {
         }
         if n == 0 {
             return true;
+        }
+        if WINDOWS.contains(p, n) {
+            return self.copy_window(p, write);
         }
         let first = p as usize >> SHIFT;
         let last = (p as usize + n - 1) >> SHIFT;
@@ -340,6 +395,150 @@ impl Memory {
         }
         self.whole.store(true, Relaxed);
         true
+    }
+
+    fn opened(&self) -> MutexGuard<'_, Vec<Window>> {
+        self.windows.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+    /// Shows a surface as rows of `stride` bytes from the start of a free block on.
+    pub fn open_window(&mut self, at: u32, plane: Plane, stride: usize) -> Result<(), String> {
+        let len = stride * plane.height;
+        self.view(plane.base, plane.extent)?;
+        let new = Window {
+            at,
+            len,
+            stride,
+            plane,
+            count: 0,
+            copy: 0,
+        };
+        let blocks = new.blocks();
+        let list = self
+            .windows
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner);
+        let used = |w: &Window| w.blocks().start < blocks.end && blocks.start < w.blocks().end;
+        if at as usize % BLOCK != 0
+            || !WINDOWS.contains(at, len)
+            || len == 0
+            || stride < plane.row()
+            || WINDOWS.contains(plane.base, 1)
+            || list.iter().any(used)
+        {
+            return Err("invalid linear window".into());
+        }
+        list.push(new);
+        Ok(())
+    }
+    /// False if there is no window with this start.
+    pub fn close_window(&mut self, at: u32) -> Result<bool, String> {
+        let Some(i) = self.opened().iter().position(|w| w.at == at) else {
+            return Ok(false);
+        };
+        self.settle_window(i)?;
+        self.opened().swap_remove(i);
+        Ok(true)
+    }
+    /// Puts changes in copies to their surfaces and drops the copies.
+    pub fn settle_windows(&mut self) -> Result<(), String> {
+        let count = self.opened().len();
+        (0..count).try_for_each(|i| self.settle_window(i))
+    }
+    /// Start and size of the memory of all surfaces with a window.
+    pub fn windows(&self) -> Vec<(u32, usize)> {
+        let list = self.opened();
+        list.iter()
+            .map(|w| (w.plane.base, w.plane.extent))
+            .collect()
+    }
+    fn settle_window(&mut self, i: usize) -> Result<(), String> {
+        let list = self
+            .windows
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner);
+        let w = &mut list[i];
+        let (plane, stride, copy) = (w.plane, w.stride, std::mem::take(&mut w.copy));
+        if copy == 0 {
+            return Ok(());
+        }
+        let (at, len, blocks) = (w.at as usize, w.len, w.blocks());
+        for block in blocks {
+            self.table()[block].store(HELD, Relaxed);
+        }
+        if copy & WRITE == 0 {
+            return Ok(());
+        }
+        // SAFETY: a window with a copy has memory, which is outside of all surfaces.
+        let data = unsafe { std::slice::from_raw_parts(self.space.0.add(at), len) };
+        plane.store(self, 0, data, stride, (plane.width, plane.height))?;
+        self.marks.mark(plane.base, plane.extent);
+        Ok(())
+    }
+    /// Gives the window at an address its copy.
+    fn copy_window(&self, p: u32, write: bool) -> bool {
+        let mut list = self.opened();
+        let Some(w) = list.iter_mut().find(|w| w.contains(p, 1)) else {
+            return false;
+        };
+        if w.copy == 0 {
+            let Ok(guest) = self.view(w.plane.base, w.plane.extent) else {
+                return false;
+            };
+            if !w.blocks().all(|block| self.hold(block)) {
+                return false;
+            }
+            // SAFETY: the blocks have memory. Nothing refers to them without the bits in the
+            // table, and only this place sets them, while it holds the lock.
+            let data =
+                unsafe { std::slice::from_raw_parts_mut(self.space.0.add(w.at as usize), w.len) };
+            if w.stride > w.plane.row() {
+                data.fill(0);
+            }
+            if w.plane.load_from(guest, 0, data, w.stride).is_err() {
+                return false;
+            }
+        }
+        w.copy |= if write { READ | WRITE } else { READ };
+        for block in w.blocks() {
+            self.table()[block].store(HELD | w.copy, Relaxed);
+        }
+        true
+    }
+    /// A single access to a window. None if it has to go to the copy.
+    #[inline(never)]
+    fn through(&mut self, p: u32, n: usize, v: Option<u32>) -> Option<u32> {
+        let list = self
+            .windows
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner);
+        let w = list.iter_mut().find(|w| w.contains(p, n))?;
+        w.count += 1;
+        if w.copy != 0 || w.count > SINGLE {
+            return None;
+        }
+        let (mut done, mut out) = (0, 0u32);
+        let mut parts = [(0, 0, 0); 4];
+        let mut count = 0;
+        while done < n {
+            let (at, len) = w.place(p + done as u32).unwrap_or((0, 1));
+            // A part has one, two or four bytes.
+            let len = len.min(n - done);
+            let len = 1 << len.ilog2();
+            parts[count] = (at, len, 8 * (n - done - len));
+            count += 1;
+            done += len;
+        }
+        for &(at, len, shift) in &parts[..count] {
+            match v {
+                _ if at == 0 => {}
+                None => out |= self.read(at, len) << shift,
+                Some(v) => {
+                    self.write(at, len, v >> shift);
+                    self.marks.mark(at, len);
+                }
+            }
+        }
+        Some(out)
     }
     /// Blocks with memory, for tests.
     #[cfg(test)]
@@ -496,9 +695,16 @@ impl CpuBus for Memory {
     }
     #[inline]
     fn read(&mut self, p: u32, n: usize) -> u32 {
-        if !self.reach(p, n, false) {
-            self.fault.get_or_insert(p);
-            return 0;
+        if !self.ready(p, n, false) {
+            if WINDOWS.contains(p, n)
+                && let Some(v) = self.through(p, n, None)
+            {
+                return v;
+            }
+            if !self.find(p, n, false) {
+                self.fault.get_or_insert(p);
+                return 0;
+            }
         }
         // SAFETY: checked, at most four bytes with memory.
         unsafe {
@@ -515,9 +721,14 @@ impl CpuBus for Memory {
     }
     #[inline]
     fn write(&mut self, p: u32, n: usize, v: u32) {
-        if !self.reach(p, n, true) {
-            self.fault.get_or_insert(p);
-            return;
+        if !self.ready(p, n, true) {
+            if WINDOWS.contains(p, n) && self.through(p, n, Some(v)).is_some() {
+                return;
+            }
+            if !self.find(p, n, true) {
+                self.fault.get_or_insert(p);
+                return;
+            }
         }
         // SAFETY: as above.
         unsafe {
@@ -591,11 +802,13 @@ impl<'de> Deserialize<'de> for Page {
     }
 }
 impl Memory {
-    /// Number and contents of the pages that are not zero, without the font.
+    /// Number and contents of the pages that are not zero, without the font and windows.
     fn used(&self) -> impl Iterator<Item = (u32, &[u8])> {
         let blocks = (0..BLOCKS).filter(|&block| {
             self.table()[block].load(Relaxed) & HELD != 0
-                && !SHARED.contains((block as u32) << SHIFT, BLOCK)
+                && ![SHARED, WINDOWS]
+                    .iter()
+                    .any(|a| a.contains((block as u32) << SHIFT, BLOCK))
         });
         blocks
             // The first page holds the table.
@@ -657,6 +870,7 @@ impl<'de> Deserialize<'de> for Pages {
                 let mut next = 0;
                 while let Some((i, page)) = seq.next_element::<(u32, Page)>()? {
                     let at = i.checked_mul(PAGE as u32);
+                    // No window is open here.
                     let at = at.filter(|at| i >= next && m.allows(*at, PAGE, true));
                     let (Some(at), PAGE) = (at, page.0.len()) else {
                         return Err(de::Error::custom("invalid memory page"));

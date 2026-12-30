@@ -1,5 +1,9 @@
 use aruangcx::GameCube;
 fn main() -> Result<(), String> {
+    #[cfg(windows)]
+    if std::env::var_os("GCX_CRASH").is_some() {
+        crash::report();
+    }
     let mut args = std::env::args_os().skip(1);
     let path = args.next().ok_or("probe <file> [fields]")?;
     if std::env::var_os("GCX_WII_INFO").is_some() {
@@ -31,8 +35,12 @@ fn main() -> Result<(), String> {
         .transpose()
         .map_err(|e| e.to_string())?
         .unwrap_or(1);
+    let image = std::env::var_os("GCX_CRASH").map(|_| m.ram().to_vec());
     if std::env::var_os("GCX_INTERPRETER").is_some() {
         m.set_dynarec(false);
+    }
+    if let Some(dir) = std::env::var_os("GCX_CACHE") {
+        m.set_cache_dir(dir);
     }
     // Boot through an owner-supplied IPL copy, then continue with the
     // prepared disc machine once the IPL requests the apploader.
@@ -219,7 +227,13 @@ fn main() -> Result<(), String> {
             return Err("pad tape ends before last field".into());
         }
     }
+    // Fields that take longer than this in milliseconds are listed with their profile. The
+    // summary at the end is about the last field then.
+    let slow = std::env::var("GCX_SLOW")
+        .ok()
+        .and_then(|s| s.parse::<f64>().ok());
     for i in 0..n {
+        let field = std::time::Instant::now();
         if i == warmup {
             m.take_profile();
             before = m.raster_stats();
@@ -294,6 +308,15 @@ fn main() -> Result<(), String> {
             nonzero += u64::from(s != 0);
             full_scale += u64::from(matches!(s, i16::MIN | i16::MAX));
         }
+        if let Some(limit) = slow {
+            let (ms, profile) = (field.elapsed().as_secs_f64() * 1e3, m.take_profile());
+            if ms > limit {
+                println!("Slow field {i}: {ms:.1} ms {profile:?}");
+            }
+        }
+        if let (Err(_), Some(image)) = (&result, &image) {
+            changed(image, m.ram(), m.cpu().pc);
+        }
         if !quiet || i + 1 == n || result.is_err() {
             println!("{}", m.debug_report());
         }
@@ -320,6 +343,9 @@ fn main() -> Result<(), String> {
     }
     if let Some(root) = &saves {
         flush_saves(&m, root)?;
+    }
+    if let Some(path) = std::env::var_os("GCX_STATE_OUT") {
+        std::fs::write(path, m.save_state()).map_err(|e| e.to_string())?;
     }
     for key in ["GCX_SD_OUT", "GCX_CARD_B_OUT", "GCX_WII_SAVES_OUT"] {
         if let Some(path) = std::env::var_os(key) {
@@ -472,4 +498,67 @@ fn flush_saves(m: &GameCube, root: &std::path::Path) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// After a crash of the guest: whether its memory near this address is still the one of
+/// the start, and which bytes are not.
+fn changed(start: &[u8], now: &[u8], pc: u32) {
+    let at = (pc & 0x1ffffff) as usize & !31;
+    let same = |line: &usize| start.get(*line..line + 32) == now.get(*line..line + 32);
+    let first = (0..=at).rev().step_by(32).find(same).map_or(0, |l| l + 32);
+    let last = (at..now.len()).step_by(32).find(same).unwrap_or(now.len());
+    println!("Memory at {pc:08x} changed from {first:#x} to {last:#x}");
+    for line in (at.saturating_sub(64)..at + 96).step_by(32) {
+        println!("  {line:06x} {:02x?}", &now[line..line + 32]);
+        println!("  before {:02x?}", &start[line..line + 32]);
+    }
+}
+
+/// Says where the program has crashed: module, offset and thread.
+#[cfg(windows)]
+mod crash {
+    use std::ffi::c_void;
+    #[repr(C)]
+    struct Record {
+        code: u32,
+        flags: u32,
+        next: *const Record,
+        address: *const c_void,
+    }
+    #[repr(C)]
+    struct Pointers {
+        record: *const Record,
+        context: *const c_void,
+    }
+    type Filter = unsafe extern "system" fn(*const Pointers) -> i32;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetUnhandledExceptionFilter(filter: Filter) -> *const c_void;
+        fn GetModuleHandleExW(flags: u32, at: *const c_void, module: *mut *const u8) -> i32;
+        fn GetModuleFileNameW(module: *const u8, name: *mut u16, size: u32) -> u32;
+    }
+    unsafe extern "system" fn filter(p: *const Pointers) -> i32 {
+        // SAFETY: the system passes valid records, and the module is only looked at.
+        unsafe {
+            let record = &*(*p).record;
+            let mut module = std::ptr::null();
+            // By address, without a reference.
+            GetModuleHandleExW(6, record.address, &mut module);
+            let mut name = [0u16; 260];
+            let len = GetModuleFileNameW(module, name.as_mut_ptr(), 260) as usize;
+            eprintln!(
+                "crash {:08x} at {:?}, {} + {:#x}, thread {:?}",
+                record.code,
+                record.address,
+                String::from_utf16_lossy(&name[..len]),
+                (record.address as usize).wrapping_sub(module as usize),
+                std::thread::current().name()
+            );
+        }
+        0
+    }
+    pub fn report() {
+        // SAFETY: the filter lives as long as the program.
+        unsafe { SetUnhandledExceptionFilter(filter) };
+    }
 }

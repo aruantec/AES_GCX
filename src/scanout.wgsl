@@ -1,16 +1,26 @@
-struct Params { width:u32, height:u32, scale:u32, flags:u32, x:u32,y:u32,step:u32,pad:u32 }
+struct Params { width:u32, height:u32, scale:u32, flags:u32, x:u32,y:u32,step:u32,view:u32 }
 @group(0) @binding(3) var<storage,read> enhanced:array<u32>;
 var<private> subpixel:vec2u;
 @group(0) @binding(0) var<uniform> cfg:Params;
 @group(0) @binding(1) var<storage, read> xfb:array<u32>;
 @group(0) @binding(2) var<storage, read_write> rgb:array<u32>;
 
+// The copy may have read stored RGBA6 samples as RGB8, or the reverse.
+fn viewed(c:u32)->u32{
+    if((cfg.view&64u)!=0u){return (c&0xfc0000u)|((c<<2u)&0x3f000u)|((c<<4u)&0xfc0u)|(c>>26u);}
+    if((cfg.view&128u)!=0u){
+        let v=(vec3u(c)>>vec3u(18u,12u,6u))&vec3u(63u);
+        let w=(v<<vec3u(2u))|(v>>vec3u(4u));
+        return (w.x<<16u)|(w.y<<8u)|w.z;
+    }
+    return c;
+}
 fn samplePair(pos:vec2<u32>, offset:u32) -> vec3<i32> {
     let p = min(pos, vec2(cfg.width-1u, cfg.height-1u));
     if(cfg.step!=0u && offset==0u){
         let sx=(p.x+cfg.x)*cfg.scale+subpixel.x;
         let sy=cfg.y*cfg.scale+((p.y*cfg.scale+subpixel.y)*cfg.step>>8u);
-        let b=enhanced[min(sy,528u*cfg.scale-1u)*640u*cfg.scale+sx];
+        let b=viewed(enhanced[min(sy,528u*cfg.scale-1u)*640u*cfg.scale+sx]);
         return vec3i(vec3u(b>>16u,b>>8u,b)&vec3u(255));
     }
     let pair = xfb[offset + ((p.y * cfg.width + p.x) >> 1u)];

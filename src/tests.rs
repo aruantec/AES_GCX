@@ -188,13 +188,24 @@ fn stream_deadline_follows_rate_and_dma_boundary() {
     b.tick();
     // The next 32 kHz AI sample is at cycle 15188. The 48 kHz DMA
     // counter has already advanced once, and is due again at 20250.
+    // Neither one raises an interrupt before the counter reaches its limit.
+    b.write(0xcc006c0c, 4, 1);
     assert_eq!(b.poll_limit(), 15360);
     b.write(0xcc006c00, 4, 3);
     assert_eq!(b.poll_limit(), 13568);
+    b.write(0xcc006c0c, 4, 5);
+    assert_eq!(b.poll_limit(), (13539 + 4 * 10125u64).next_multiple_of(256));
     b.cycles = 13568;
     b.tick();
     assert_eq!(b.reg(0x6c08), 1);
-    assert_eq!(b.poll_limit(), 20480);
+    // A program that reads the counter sees it at the last tick.
+    b.cycles = 13568 + 10125 + 256;
+    assert_eq!(b.read(0xcc006c08, 4), 2);
+    // Two blocks of 32 bytes: the interrupt comes after the first one.
+    b.write(0xcc005036, 2, 0x8001);
+    b.write(0xcc006c00, 4, 0);
+    let words = b.poll_limit() - b.audio_time;
+    assert!((7 * 10125..=8 * 10125 + 256).contains(&words), "{words}");
 }
 
 #[test]
@@ -339,7 +350,7 @@ fn native_locked_cache_matches_bus_at_window_edges() {
             s.run_cycles(8000).unwrap();
         }
         assert_eq!(m.state.cpu.gpr, reference.state.cpu.gpr);
-        assert_eq!(m.state.bus.locked, reference.state.bus.locked);
+        assert!(m.state.bus.locked[..] == reference.state.bus.locked[..]);
     }
     assert!(m.take_profile().native_instructions > 14000);
 }
@@ -458,7 +469,7 @@ fn native_gather_pipe_runs_match_interpreter() {
             assert!(m.save_state() == reference.save_state(), "fifo {fifo:?}");
         }
         let profile = m.take_profile();
-        assert!(profile.bus_stores > 10000, "{profile:?}");
+        assert!(profile.interpreted < 10000, "{profile:?}");
         assert!(profile.native_instructions > 20000, "{profile:?}");
     }
 }
@@ -587,6 +598,7 @@ fn fifo_triangle(m: &mut GameCube) {
     for x in bytes {
         b.write(0xcc008000, 1, x as u32)
     }
+    b.drain();
     assert_eq!(b.gx.triangles, 1);
     assert_eq!(b.gx.copies, 1);
     // The field's end completes display copies in guest RAM, without
@@ -634,6 +646,7 @@ fn fifo_opaque_batch(m: &mut GameCube, count: u32) {
     for x in bytes {
         b.write(0xcc008000, 1, x as u32)
     }
+    b.drain();
     assert_eq!(b.gx.triangles, u64::from(count));
     m.run_frame().unwrap()
 }
@@ -957,6 +970,8 @@ fn paired_gather_respects_packet_and_ring_boundaries() {
         a.write_pair(0xcc008000, 0x41424344, 0x45464748);
         b.write(0xcc008000, 4, 0x41424344);
         b.write(0xcc008004, 4, 0x45464748);
+        a.drain();
+        b.drain();
         assert_eq!(a.io, b.io);
         assert_eq!(a.last_io, b.last_io);
         assert_eq!(a.gx.xf[0x25], 0x45464748);
@@ -966,8 +981,62 @@ fn paired_gather_respects_packet_and_ring_boundaries() {
     a.write_pair(0xcc008000, 0x61471234, 0x56000000);
     b.write(0xcc008000, 4, 0x61471234);
     b.write(0xcc008004, 4, 0x56000000);
+    a.drain();
+    b.drain();
+    // The first token, then the one in the second half.
+    for b in [&mut a, &mut b] {
+        for _ in 0..8 {
+            b.cycles += 4096;
+            b.tick();
+        }
+    }
     assert_eq!(a.half(0x100e), 0x3456);
     assert_eq!(a.io, b.io);
+}
+#[test]
+fn the_end_of_drawing_waits_until_the_program_is_ready() {
+    let mut b = Bus::new();
+    b.cycles = 1 << 20;
+    b.write(0xcc003004, 4, 0x600);
+    b.write(0xcc00100a, 2, 3);
+    b.write(0xcc008000, 1, 0x61);
+    b.write(0xcc008000, 4, 0x45000002);
+    b.write(0xcc008000, 1, 0x61);
+    b.write(0xcc008000, 4, 0x47000012);
+    for _ in 0..8 {
+        b.write(0xcc008000, 4, 0);
+    }
+    b.drain();
+    assert!(!b.irq && b.half(0x100a) == 3 && b.poll_limit() > b.cycles);
+    // A handler that is registered now is not too late.
+    b.cycles += 512;
+    b.tick();
+    assert!(!b.irq && b.half(0x100e) == 0);
+    // A state has them as well.
+    b.suspend();
+    let saved = bincode::serialize(&b).unwrap();
+    let mut copy: Bus = bincode::deserialize(&saved).unwrap();
+    for b in [&mut b, &mut copy] {
+        for _ in 0..4 {
+            b.tick();
+            b.cycles += 1024;
+        }
+        // The handler of the first one does not take the second one away.
+        assert!(b.irq && b.half(0x100a) == 11 && b.half(0x100e) == 0);
+        b.write(0xcc00100a, 2, 15);
+        assert!(!b.irq);
+        b.tick();
+        assert!(b.irq && b.half(0x100a) == 7 && b.half(0x100e) == 0x12);
+        // Not even one that never answers can stop it for ever.
+        b.gx.finish = true;
+        b.tick();
+        b.cycles += 5000;
+        b.tick();
+        assert_eq!(b.half(0x100a), 7);
+        b.cycles += 10000;
+        b.tick();
+        assert_eq!(b.half(0x100a), 15);
+    }
 }
 #[test]
 fn fifo_wraps_on_the_last_cache_line() {
@@ -976,6 +1045,7 @@ fn fifo_wraps_on_the_last_cache_line() {
     b.write(0xcc003010, 4, 0x103c);
     b.write(0xcc003014, 4, 0x103e);
     b.write(0xcc008000, 4, 0x11223344);
+    b.drain();
     assert_eq!(b.reg(0x3014), 0x1002);
     assert_eq!(b.read(0x103e, 2), 0x1122);
     assert_eq!(b.read(0x1000, 2), 0x3344);
@@ -988,7 +1058,6 @@ fn direct_link_reports_callee_pc_on_guard_exit() {
     let code = [0x38630001, 0x48000004, 0xc0200200, 0x4bfffff4];
     let mut m = machine(&code);
     m.run_cycles(40000).unwrap();
-    m.cache.pack();
     assert!(m.take_profile().native_instructions > 30000);
     // FPU unavailable in the second block. The exception must identify
     // the load even though the direct edge never left translated code.
@@ -1019,7 +1088,6 @@ fn packed_blocks_keep_local_branches_and_detect_rewrites() {
     r.set_dynarec(false);
     for s in [&mut m, &mut r] {
         s.run_cycles(100000).unwrap();
-        s.cache.pack();
         s.run_cycles(40000).unwrap();
         s.state.bus.put(0x3100 + 8 * 60, 0x3863ffff);
         s.run_cycles(15000).unwrap();
@@ -1096,7 +1164,6 @@ fn linked_target_revalidates_after_store_through_alias() {
     m.state.cpu.gpr[5] = 0xc0004000;
     m.state.cpu.gpr[4] = 0x38630002;
     m.run_cycles(8192).unwrap();
-    m.cache.pack();
     m.take_profile();
     m.run_cycles(256).unwrap();
     assert_eq!(m.take_profile().dispatches, 1);
@@ -1118,6 +1185,8 @@ fn cp_breakpoint_latches_until_disarmed() {
     b.write(0xcc000002, 2, 0x37);
     assert!(!b.irq);
     b.write(0xcc008000, 4, 0);
+    assert_eq!(b.reg(0x3014), 0x10000);
+    b.drain();
     assert_eq!(b.reg(0x3014), 0x10002);
     assert_ne!(b.half(0) & 16, 0);
     assert!(b.irq);
@@ -1127,7 +1196,88 @@ fn cp_breakpoint_latches_until_disarmed() {
     b.write(0xcc000002, 2, 0x36);
     assert!(!b.irq);
     b.write(0xcc000002, 2, 0x37);
+    assert!(b.irq);
+    // Bytes that wait in the write gather pipe do not move the hardware's pointer, which
+    // is where a game puts the next breakpoint.
+    b.write(0xcc000002, 2, 0x15);
+    b.write(0xcc003010, 4, 0x103e0);
+    b.write(0xcc003014, 4, 0x10064);
+    b.write(0xcc00003c, 2, 0x60);
+    b.write(0xcc000002, 2, 0x37);
     assert!(b.irq)
+}
+
+/// Commands behind a breakpoint stay in the FIFO until the program takes it away or
+/// moves it. A program that prepares the next picture relies on that.
+#[test]
+fn the_command_processor_stops_at_a_breakpoint() {
+    let token = |b: &mut Bus, value: u32| {
+        b.write(0xcc008000, 1, 0x61);
+        b.write(0xcc008000, 4, 0x47000000 | value);
+        // Filled up to a burst, as after a flush.
+        for _ in 0..27 {
+            b.write(0xcc008000, 1, 0)
+        }
+    };
+    let seen = |b: &mut Bus| {
+        b.drain();
+        let token = b.gx.token.take();
+        token.or_else(|| {
+            let all: Vec<_> = std::mem::take(&mut b.signals).into_iter().collect();
+            all.last().and_then(|s| s.1)
+        })
+    };
+    let pointers = |b: &mut Bus| {
+        let mut pair = |i: u32| b.read(0xcc000000 + i, 2) | b.read(0xcc000002 + i, 2) << 16;
+        [pair(0x30), pair(0x34), pair(0x38)]
+    };
+    let breakpoint = |b: &mut Bus, at: u32| {
+        b.write(0xcc000002, 2, 0x14);
+        b.write(0xcc00003c, 2, at & 0xffff);
+        b.write(0xcc00003e, 2, at >> 16);
+        b.write(0xcc000002, 2, 0x36);
+        b.write(0xcc000002, 2, 0x37);
+    };
+    let mut b = Bus::new();
+    b.write(0xcc003004, 4, 0x800);
+    b.write(0xcc00300c, 4, 0x10000);
+    b.write(0xcc003010, 4, 0x1007c);
+    b.write(0xcc003014, 4, 0x10000);
+    for (i, v) in [(0x20, 0), (0x22, 1), (0x24, 0x7c), (0x26, 1), (2, 0x15)] {
+        b.write(0xcc000000 + i, 2, v);
+    }
+    token(&mut b, 1);
+    assert_eq!(seen(&mut b), Some(1));
+    assert_eq!(pointers(&mut b), [0, 0x10020, 0x10020]);
+    // The end of a picture. It is reached at once.
+    breakpoint(&mut b, 0x10020);
+    assert!(b.irq);
+    // The program takes note of that, but the breakpoint stays.
+    b.write(0xcc000002, 2, 0x17);
+    assert!(!b.irq);
+    token(&mut b, 2);
+    token(&mut b, 3);
+    token(&mut b, 4);
+    assert_eq!(seen(&mut b), None);
+    assert_eq!(pointers(&mut b), [0x60, 0x10000, 0x10020]);
+    // Moved by two pictures, it lets two pass, and the third over the end of the buffer.
+    breakpoint(&mut b, 0x10060);
+    assert!(b.irq);
+    assert_eq!(seen(&mut b), Some(3));
+    assert_eq!(pointers(&mut b), [0x20, 0x10000, 0x10060]);
+    token(&mut b, 5);
+    assert_eq!(seen(&mut b), None);
+    b.write(0xcc000002, 2, 0x15);
+    assert!(!b.irq);
+    assert_eq!(seen(&mut b), Some(5));
+    assert_eq!(pointers(&mut b), [0, 0x10020, 0x10020]);
+    // In the middle of what comes at once.
+    breakpoint(&mut b, 0x10040);
+    assert!(!b.irq);
+    token(&mut b, 6);
+    token(&mut b, 7);
+    assert_eq!(seen(&mut b), Some(6));
+    assert!(b.irq);
 }
 
 #[cfg(feature = "host-gpu")]
@@ -1331,6 +1481,7 @@ fn banded_display_copies_compose_one_enhanced_picture() {
     for x in bytes {
         b.write(0xcc008000, 1, x as u32)
     }
+    b.drain();
     assert_eq!(b.gx.copies, 2);
     m.run_frame().unwrap();
     m.refresh_picture();
@@ -1428,6 +1579,7 @@ fn palette_upload_freezes_indices_and_restores_with_state() {
         b.write(0xcc008000, 1, 0x61);
         b.write(0xcc008000, 4, cmd);
     }
+    b.drain();
     b.put(32, 0);
     b.gx.bp[0x28] = 64;
     b.gx.bp[0x98] = 0x402;
@@ -1524,7 +1676,8 @@ fn float_conditions_and_signs_match_interpreter() {
         s.state.cpu.fpr[2] = [1f64.to_bits(), (-1f64).to_bits()];
         s.run_cycles(10000).unwrap()
     }
-    assert!(m.take_profile().native_instructions > 9000);
+    let profile = m.take_profile();
+    assert!(profile.native_instructions + profile.idle_cycles > 9000);
     assert!(r.save_state() == m.save_state())
 }
 
@@ -1534,7 +1687,6 @@ fn indirect_link_rejects_an_invalid_pc_with_the_same_physical_bits() {
     let mut m = machine(&[0x38630001, 0x4e800020]);
     m.state.cpu.lr = 0x80003100;
     m.run_cycles(4096).unwrap();
-    m.cache.pack();
     m.state.cpu.lr = 0x40003100;
     assert!(m.run_cycles(16).is_err());
     assert_eq!(m.cpu().pc, 0x40003100);
@@ -1593,7 +1745,7 @@ fn paired_fifo_stores_keep_quantizer_and_signed_offset() {
         s.run_cycles(12346).unwrap();
         assert_eq!(s.state.bus.half(0x100e), 0x1234);
     }
-    assert!(m.take_profile().bus_stores > 7000);
+    assert!(m.take_profile().native_instructions > 9000);
     assert!(m.save_state() == r.save_state());
 }
 
@@ -1611,13 +1763,8 @@ fn fifo_store_exits_keep_bus_order_and_budget() {
         s.run_cycles(12349).unwrap();
         assert_eq!(s.state.bus.half(0x100e), 0x1234);
     }
-    // Gather-pipe stores run inside native code; the dispatcher no longer
-    // has to take them one exit at a time.
     let profile = m.take_profile();
-    assert!(
-        profile.bus_stores > 500 && profile.native_instructions > 500,
-        "{profile:?}"
-    );
+    assert!(profile.native_instructions > 9000, "{profile:?}");
     assert!(m.save_state() == r.save_state())
 }
 
@@ -2077,7 +2224,7 @@ fn adjacent_memory_guard_observes_boundaries_and_base_writes() {
             core.run_cycles(2048).unwrap();
         }
         assert_eq!(m.cpu().gpr, other.cpu().gpr);
-        assert!(m.state.bus.ram == other.state.bus.ram);
+        assert!(m.state.bus.ram[..] == other.state.bus.ram[..]);
     }
     assert!(m.take_profile().native_instructions > 1000);
     for core in [&mut m, &mut other] {
@@ -2197,4 +2344,56 @@ fn wii_ipc_file_and_sd_roundtrip() {
         &fresh.sd_card().unwrap()[512..516],
         &0x1234abcdu32.to_be_bytes()
     );
+}
+#[cfg(all(feature = "dynarec", target_arch = "x86_64"))]
+#[test]
+fn native_eqv_and_orc_match_interpreter() {
+    // X-form logical ops with and without Rc, including RA aliasing RS
+    // and RA aliasing RB, against the interpreter.
+    let x = |s: u32, a: u32, b: u32, xo: u32, rc: u32| {
+        (31 << 26) | (s << 21) | (a << 16) | (b << 11) | (xo << 1) | rc
+    };
+    let code = [
+        0x38631235,
+        0x64848021,
+        x(3, 5, 4, 284, 0),
+        x(4, 4, 5, 284, 1),
+        x(5, 6, 3, 412, 0),
+        x(6, 5, 5, 412, 1),
+        0x4bffffe8,
+    ];
+    let mut m = machine(&code);
+    let mut reference = machine(&code);
+    reference.set_dynarec(false);
+    for cycles in [40001, 1003, 997] {
+        m.run_cycles(cycles).unwrap();
+        reference.run_cycles(cycles).unwrap();
+        assert!(m.save_state() == reference.save_state());
+    }
+    assert!(m.take_profile().native_instructions > 39000);
+}
+#[test]
+fn the_pipe_gives_whole_bursts_to_the_fifo() {
+    let mut b = Bus::new();
+    b.write(0xcc00300c, 4, 0x1000);
+    b.write(0xcc003010, 4, 0x13e0);
+    b.write(0xcc003014, 4, 0x1000);
+    for i in 0..7 {
+        b.write(0xcc008000, 4, 0x01010101 * i);
+    }
+    b.write(0xcc008000, 2, 0x5566);
+    assert_eq!(b.reg(0x3014), 0x1000);
+    assert_eq!(b.ram[0x1004..0x1008], [0; 4]);
+    b.write(0xcc008000, 4, 0x778899aa);
+    assert_eq!(b.reg(0x3014), 0x1020);
+    assert_eq!(
+        b.ram[0x1018..0x1022],
+        [6, 6, 6, 6, 0x55, 0x66, 0x77, 0x88, 0, 0]
+    );
+    // The rest takes effect before a register is read.
+    assert_eq!(b.read(0xcc003014, 4), 0x1022);
+    assert_eq!(b.ram[0x1020..0x1022], [0x99, 0xaa]);
+    b.write(0xcc008000, 1, 0xbb);
+    b.drain();
+    assert_eq!((b.reg(0x3014), b.ram[0x1022]), (0x1023, 0xbb));
 }

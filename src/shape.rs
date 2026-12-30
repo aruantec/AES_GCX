@@ -2,7 +2,7 @@
 //! program (stages, combiners, texture formats, tests) becomes constants in
 //! the shader. Addresses, sizes, colors and references stay in the scene, so
 //! few shaders cover a game. The general shader draws until one is ready.
-use crate::material::{self, FOG, HEADER, NEEDS_LOD, STAGE, SWAP};
+use crate::material::{self, FOG, HEADER, NEEDS_LOD, STAGE, SWAP, UPPER};
 use std::{
     collections::HashMap,
     fmt::Write,
@@ -50,7 +50,7 @@ fn visit(m: &[u32], mut word: impl FnMut(usize, u32)) {
         word(d + 7, !0);
     }
 }
-fn outline(m: &[u32]) -> Vec<(u32, u32)> {
+pub(super) fn outline(m: &[u32]) -> Vec<(u32, u32)> {
     let mut shape = vec![(0, 0); material::program_words(m)];
     visit(m, |i, mask| shape[i] = (mask, m[i] & mask));
     shape
@@ -60,15 +60,10 @@ fn outline(m: &[u32]) -> Vec<(u32, u32)> {
 fn digest(m: &[u32]) -> u64 {
     let mut h = 0u64;
     visit(m, |i, mask| {
-        let v = u64::from(m[i] & mask) << 8 ^ i as u64;
+        let v = u64::from(mask) << 40 ^ u64::from(m[i] & mask) << 8 ^ i as u64;
         h = (h.rotate_left(23) ^ v).wrapping_mul(0x9e37_79b9_7f4a_7c15);
     });
     h ^ h >> 32
-}
-
-/// Long programs take seconds to compile.
-pub(super) fn is_long(shape: &Shape) -> bool {
-    shape[7].1 > 4
 }
 
 fn format(desc: u32) -> &'static str {
@@ -130,11 +125,62 @@ fn rename(text: &str, stage: usize) -> String {
         })
 }
 
+/// `shader` without the parts under these tags. Others stay with their tags.
+pub(super) fn without(shader: &str, parts: &[&str]) -> String {
+    let mut out = String::new();
+    let mut hidden = None;
+    for line in shader.lines() {
+        let tag = line
+            .trim()
+            .strip_prefix("//<")
+            .map(|t| t.trim_end_matches('>'));
+        match tag {
+            Some(t) if hidden.is_none() && parts.contains(&t) => hidden = Some(t),
+            Some(t) if hidden.is_some_and(|h| t.strip_prefix('/') == Some(h)) => hidden = None,
+            _ if hidden.is_none() => {
+                out.push_str(line);
+                out.push('\n');
+            }
+            _ => {}
+        }
+    }
+    debug_assert!(hidden.is_none());
+    out
+}
+/// The texture coordinates that a program samples with, for paint.wgsl.
+fn coordinates(shape: &Shape) -> String {
+    let word = |i: usize| shape[i].1;
+    let count = word(7) as usize;
+    let mut used = [(false, false); 8];
+    let first = shape.len() - STAGE * (word(5) >> 16 & 7) as usize;
+    let stages = (HEADER..HEADER + STAGE * count).step_by(STAGE);
+    for d in stages.filter(|d| word(d + 5) != u32::MAX) {
+        let k = (word(d + 3) >> 24 & 3) as usize + if word(d) & UPPER != 0 { 4 } else { 0 };
+        used[k].0 = true;
+        used[k].1 |= word(d) & NEEDS_LOD != 0;
+    }
+    for d in (first..shape.len()).step_by(STAGE) {
+        let k = (word(d + 3) >> 24 & 3) as usize + if word(d) & UPPER != 0 { 4 } else { 0 };
+        used[k].0 = true;
+    }
+    let mut s = String::from("fn prepare(v:Varying) {\n");
+    for (k, (sampled, sized)) in used.into_iter().enumerate() {
+        if sampled {
+            let _ = writeln!(s, "st[{k}]=v.c{k}.xy/v.c{k}.z;");
+        }
+        if sized {
+            let _ = writeln!(s, "across[{k}]=dpdx(st[{k}]);down[{k}]=dpdy(st[{k}]);");
+        }
+    }
+    s.push_str("}\n");
+    s
+}
+
 /// A shader without general.wgsl for programs of one structure.
 pub(super) fn source(shader: &str, shape: &Shape) -> String {
     let word = |i: usize| shape[i].1;
     let count = word(7) as usize;
-    let mut parts = Vec::new();
+    let mut parts = vec!["exact"];
     if word(5) & FOG != 0 {
         parts.push("fog");
     }
@@ -143,6 +189,9 @@ pub(super) fn source(shader: &str, shape: &Shape) -> String {
         parts.push("depth");
     }
     let mut s = prune(shader.lines(), &parts);
+    if s.contains("prepare(v);") {
+        s.push_str(&coordinates(shape));
+    }
     if depth {
         s = s.replace("sampleStage(", &format!("sampleStage{}(", count - 1));
     }
@@ -212,6 +261,18 @@ pub(super) struct Shapes {
 impl Shapes {
     /// More than any scene needs. Further ones use the general shader.
     const MOST: usize = 4096;
+    /// The number of a shape from a file, unless no program has such a shape.
+    pub fn restore(&mut self, shape: &Shape) -> Option<u32> {
+        let mut m: Vec<u32> = shape.iter().map(|&(_, value)| value).collect();
+        if m.len() <= HEADER || m[7] > 16 || m.len() != material::program_words(&m) {
+            return None;
+        }
+        // References alone make another shape than no test, see `visit`.
+        m[6] |= u32::from(shape[6].0 != !0);
+        (outline(&m) == shape)
+            .then(|| self.number(&m))
+            .filter(|&n| n != 0)
+    }
     pub fn number(&mut self, m: &[u32]) -> u32 {
         let id = digest(m);
         if self.last.0 == id {
@@ -233,9 +294,9 @@ impl Shapes {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
-    fn program() -> Vec<u32> {
+    pub fn program() -> Vec<u32> {
         let mut m = vec![0; material::WORDS];
         m[5] = 7;
         m[6] = 0x3f0000;
@@ -286,6 +347,41 @@ mod tests {
         ] {
             assert_ne!(with(word, bits), first, "word {word}");
         }
+    }
+    #[test]
+    fn a_shape_from_a_file_has_the_number_of_its_program() {
+        let mut m = program();
+        let mut shapes = Shapes::default();
+        for (word, bits) in [
+            (0, 0),
+            (6, 0x3f0000 ^ 1),
+            (6, 1),
+            (5, FOG),
+            (5, 2 << 16),
+            (HEADER, SWAP),
+            (HEADER + 5, !0),
+            (7, 2),
+        ] {
+            m[word] ^= bits;
+            let shape = outline(&m);
+            let n = shapes.restore(&shape);
+            assert!(n.is_some(), "word {word}");
+            assert_eq!(n, Some(shapes.number(&m)), "word {word}");
+            // Anything else is refused and never read out of its bounds.
+            for i in 0..shape.len() {
+                for bit in 0..32 {
+                    let mut other = shape.clone();
+                    other[i].1 ^= 1 << bit;
+                    if let Some(n) = shapes.restore(&other) {
+                        assert_eq!(shapes.known.lock().unwrap()[n as usize - 1][..], other[..]);
+                    }
+                    other[i].0 ^= 1 << bit;
+                    shapes.restore(&other);
+                }
+                assert_eq!(shapes.restore(&shape[..i]), None);
+            }
+        }
+        assert_eq!(shapes.numbers.len(), shapes.known.lock().unwrap().len());
     }
     #[test]
     fn constants_keep_the_variable_bits() {

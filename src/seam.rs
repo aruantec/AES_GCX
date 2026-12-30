@@ -12,7 +12,7 @@ struct Corner {
     moved: [f32; 2],
 }
 #[derive(Default)]
-pub(super) struct Seams {
+pub(crate) struct Seams {
     recent: [Corner; Seams::KEEP],
     next: usize,
 }

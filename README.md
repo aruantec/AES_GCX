@@ -22,7 +22,9 @@ The GameCube pad and GX APIs remain available.
 
 The first pad also drives a Wii Remote held upright towards the screen.
 `set_wii_aim(Some([x, y]))` points at a place in the picture from 0 to 1.
-`set_wii_pointer` places it on the remote's camera instead. A Nunchuk is off
+`set_wii_pointer` places it on the remote's camera instead. A place far beside
+the picture hides the sensor bar, as for a remote held sideways. C shakes the
+remote, L is Minus and R adds a push along its top. A Nunchuk is off
 by default. `set_wii_nunchuk(true)` connects one for games that need it. The
 main stick, C and L are then the Nunchuk's stick, C and Z, the C stick moves
 the pointer and Z shakes the remote. Keep it off for all other games, whose

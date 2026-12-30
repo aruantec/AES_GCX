@@ -622,6 +622,7 @@ impl Host {
     }
     pub fn flush(&mut self) {
         if let Some(front) = &mut self.front {
+            front.read_due();
             front.submit(false);
         }
     }
@@ -1244,6 +1245,9 @@ impl Front {
     }
 
     fn draw_now(&mut self, s: &mut State, d: &Drawing, m: &mut Memory) -> Result<(), String> {
+        if !self.images.due.is_empty() {
+            self.read_due();
+        }
         let geometry = match s.mode {
             2 => Some(self.shaders.geometry(m, s.geometry_shader)?),
             _ => None,

@@ -94,17 +94,31 @@ pub(crate) fn render(mix: &mut Mixer, ram: &mut [u8], aram: &[u8], pointer: u32,
     mix.mixed += 2
 }
 
+/// Leads a voice on after its sample at `at`, which is the last one if the end lies
+/// there or in the two nibbles behind it that hold no sample. Only that place counts:
+/// a loop may start behind the end, which a program moves after the voice has jumped.
+/// A program that watches the position must never find it behind the end of a loop.
+fn advance(v: &mut [u16; WORDS], at: usize) -> usize {
+    let end = addr(v[59], v[60]);
+    let header = !matches!(v[56], 10 | 25) && (at + 1).is_multiple_of(16);
+    if at > end || at + if header { 2 } else { 0 } < end {
+        return at + 1;
+    }
+    if v[55] == 0 {
+        return end + 1;
+    }
+    v.copy_within(90..93, 80);
+    addr(v[57], v[58])
+}
+
 fn next(v: &mut [u16; WORDS], aram: &[u8], pos: &mut usize) -> Option<i16> {
     let end = addr(v[59], v[60]);
-    if *pos > end {
-        if v[55] == 0 {
-            return None;
-        }
-        *pos = addr(v[57], v[58]);
-        if *pos > end {
-            return None;
-        }
-        v.copy_within(90..93, 80)
+    if *pos > end && v[55] == 0 {
+        return None;
+    }
+    // States of earlier versions hold the place behind the end.
+    if *pos == end + 1 && v[56] == 0 && pos.is_multiple_of(16) {
+        *pos = advance(v, end);
     }
     let sample = match v[56] {
         10 => {
@@ -131,7 +145,7 @@ fn next(v: &mut [u16; WORDS], aram: &[u8], pos: &mut usize) -> Option<i16> {
             y
         }
     };
-    *pos += 1;
+    *pos = advance(v, *pos);
     Some(sample)
 }
 
@@ -211,6 +225,19 @@ mod tests {
         voice(&mut v, &[0x10, 0x00].repeat(FRAMES), &mut sum);
         assert!(sum.iter().all(|&pair| pair == [2048, 0]));
         assert_eq!(v[9], 16384);
+    }
+    #[test]
+    fn a_loop_that_ends_with_the_block_stands_at_its_start() {
+        let mut v = [0u16; WORDS];
+        v[4] = 2;
+        v[55] = 1;
+        v[56] = 10;
+        v[58] = 16;
+        v[60] = 15 + FRAMES as u16;
+        v[62] = 16;
+        let mut sum = [[0; 2]; FRAMES];
+        voice(&mut v, &[0x10, 0x00].repeat(FRAMES + 16), &mut sum);
+        assert_eq!(v[62], 16);
     }
     #[test]
     fn stereo_command_and_fractional_cursor() {

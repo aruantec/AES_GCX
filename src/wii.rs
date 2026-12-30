@@ -12,13 +12,13 @@ pub(crate) const MEM2: usize = 64 << 20;
 
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Wii {
-    pub mem2: Vec<u8>,
+    pub mem2: crate::space::Ram,
     pub storage: Storage,
     #[serde(skip)]
     pointer: Option<[i32; 2]>,
     #[serde(skip)]
     pub nunchuk: bool,
-    message: u32,
+    pub(crate) message: u32,
     reply: u32,
     ctrl: u32,
     flags: u32,
@@ -42,7 +42,8 @@ impl GameCube {
         }
     }
     /// Point the remote at a place in the picture, from (0, 0) at the top
-    /// left to (1, 1) at the bottom right. `None` returns to the stick.
+    /// left to (1, 1) at the bottom right. `None` returns to the stick. From a
+    /// place far beside the picture the remote does not see the sensor bar.
     pub fn set_wii_aim(&mut self, place: Option<[f32; 2]>) {
         if let Some(w) = &mut self.state.bus.wii {
             w.pointer = place.map(aim);
@@ -52,7 +53,7 @@ impl GameCube {
         self.state.bus.wii.is_some()
     }
     pub fn mem2(&self) -> Option<&[u8]> {
-        self.state.bus.wii.as_ref().map(|w| w.mem2.as_slice())
+        self.state.bus.wii.as_ref().map(|w| &w.mem2[..])
     }
 }
 /// The subpixel for a position centered at 128 with +Y up.
@@ -117,7 +118,7 @@ fn the_nunchuk_moves_pointing_to_the_other_stick() {
 impl Bus {
     pub fn enable_wii(&mut self) {
         self.wii = Some(Box::new(Wii {
-            mem2: vec![0; MEM2],
+            mem2: crate::space::Ram::new(MEM2),
             pointer: None,
             nunchuk: false,
             storage: Storage::default(),
@@ -228,7 +229,10 @@ pub(crate) fn bank<'a>(
     } else {
         (ram, p)
     };
-    slice.get_mut(offset..offset.checked_add(len)?)
+    let bytes = slice.get_mut(offset..offset.checked_add(len)?)?;
+    // Most callers write there.
+    crate::space::touched(bytes);
+    Some(bytes)
 }
 impl Wii {
     pub fn valid(&self) -> bool {
@@ -329,10 +333,20 @@ impl Wii {
             self.dispatch_reply(ram);
         }
     }
+    /// See `Storage`.
+    pub fn drive_work(&mut self, ram: &mut [u8]) -> Option<(u64, usize)> {
+        self.storage.drive_work(ram, &mut self.mem2)
+    }
+    pub fn finish_read(&mut self, ram: &mut [u8], disc: Option<&mut Partition>) {
+        self.storage.finish_read(ram, &mut self.mem2, disc);
+        self.dispatch_reply(ram);
+    }
     fn dispatch_reply(&mut self, ram: &mut [u8]) {
         // A later completion waits until the guest has taken the last reply.
+        let done = &mut self.storage.done;
+        let ready = done.iter().position(|d| d.1 != crate::storage::PENDING);
         if self.ctrl & 4 == 0
-            && let Some((at, rc)) = self.storage.done.pop_front()
+            && let Some((at, rc)) = ready.and_then(|i| done.remove(i))
             && let Some(buf) = bank(ram, &mut self.mem2, at, 32)
         {
             let op = buf[..4].to_vec();
@@ -368,15 +382,21 @@ const TMD_MAX: usize = 0x1e4 + 512 * 36;
 
 /// A contiguous data partition. All addresses below are byte offsets.
 pub(crate) struct Partition {
-    disc: crate::WiiDisc,
+    id: [u8; 32],
     pub(crate) partition_word: u32,
-    start: u64,
-    size: u64,
-    encryption: Option<Encryption>,
+    data: crate::reader::Reader<Data>,
     /// Partition ticket (0x2a4 bytes) and TMD as stored on the disc, for
     /// the ES title queries. The ticket's title key stays encrypted.
     ticket: Vec<u8>,
     tmd: Vec<u8>,
+}
+
+/// What the thread for the disc needs.
+struct Data {
+    disc: crate::WiiDisc,
+    start: u64,
+    size: u64,
+    encryption: Option<Encryption>,
 }
 
 /// Cluster data of an encrypted partition, decrypted one cluster at a time.
@@ -388,7 +408,7 @@ struct Encryption {
 
 impl Partition {
     pub fn id(&self) -> &[u8] {
-        &self.disc.header()[..32]
+        &self.id
     }
     /// Title ID from the partition ticket.
     pub fn title_id(&self) -> u64 {
@@ -412,62 +432,21 @@ impl Partition {
         if !allowed {
             return Err(0);
         }
-        if end > self.disc.size() {
+        let mut data = self.data.source();
+        if end > data.disc.size() {
             return Err(0x052100);
         }
-        self.disc.read_at(offset, buf).map_err(|_| 0x031100)
+        data.disc.read_at(offset, buf).map_err(|_| 0x031100)
     }
     pub fn tmd(&self) -> &[u8] {
         &self.tmd
     }
     pub fn read(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), String> {
-        if offset
-            .checked_add(buf.len() as u64)
-            .is_none_or(|end| end > self.size)
-        {
-            return Err("Read outside Wii partition".into());
-        }
-        if self.encryption.is_none() {
-            return self.disc.read_at(self.start + offset, buf);
-        }
-        let mut done = 0;
-        while done < buf.len() {
-            let position = offset + done as u64;
-            let cluster = position / DATA_CLUSTER as u64;
-            let within = (position % DATA_CLUSTER as u64) as usize;
-            let count = (DATA_CLUSTER - within).min(buf.len() - done);
-            self.load_cluster(cluster)?;
-            let (_, data) = self
-                .encryption
-                .as_ref()
-                .and_then(|encryption| encryption.cluster.as_ref())
-                .ok_or("Wii cluster was not decrypted")?;
-            buf[done..done + count].copy_from_slice(&data[within..within + count]);
-            done += count;
-        }
-        Ok(())
+        self.data.read(offset, buf)
     }
-    fn load_cluster(&mut self, cluster: u64) -> Result<(), String> {
-        let Some(encryption) = self.encryption.as_mut() else {
-            return Ok(());
-        };
-        if encryption
-            .cluster
-            .as_ref()
-            .is_some_and(|(cached, _)| *cached == cluster)
-        {
-            return Ok(());
-        }
-        let at = cluster
-            .checked_mul(DISC_CLUSTER as u64)
-            .and_then(|delta| self.start.checked_add(delta))
-            .ok_or("Wii cluster offset overflow")?;
-        let mut raw = vec![0u8; DISC_CLUSTER];
-        self.disc.read_at(at, &mut raw)?;
-        let iv: [u8; 16] = raw[CLUSTER_IV..CLUSTER_IV + 16].try_into().unwrap();
-        aes::cbc_decrypt(&encryption.key, &iv, &mut raw[HASH_LEN..]);
-        encryption.cluster = Some((cluster, raw[HASH_LEN..].to_vec().into_boxed_slice()));
-        Ok(())
+    /// The guest has started a read.
+    pub fn expect(&mut self, offset: u64, len: usize) {
+        self.data.expect(offset, len)
     }
     // https://wiibrew.org/wiki/Wiidisc
     /// `keys` are host-supplied common key candidates. When empty the file
@@ -517,29 +496,90 @@ impl Partition {
                     disc.read_at(tmd_at, &mut tmd)?;
                 }
                 head.truncate(TICKET_LEN);
-                let mut partition = Self {
+                let id = disc.header()[..32].try_into().unwrap();
+                let mut data = Data {
                     disc,
-                    partition_word: (base / 4) as u32,
                     start,
                     size,
                     encryption: None,
-                    ticket: head,
-                    tmd,
                 };
                 if encrypted {
-                    partition.unlock(keys)?;
+                    data.unlock(keys, &head)?;
                 }
-                return Ok(partition);
+                return Ok(Self {
+                    id,
+                    partition_word: (base / 4) as u32,
+                    data: crate::reader::Reader::new(data),
+                    ticket: head,
+                    tmd,
+                });
             }
         }
         Err("Missing Wii game partition".into())
+    }
+}
+
+impl crate::reader::Source for Data {
+    fn size(&self) -> u64 {
+        self.size
+    }
+    fn read(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), String> {
+        if offset
+            .checked_add(buf.len() as u64)
+            .is_none_or(|end| end > self.size)
+        {
+            return Err("Read outside Wii partition".into());
+        }
+        if self.encryption.is_none() {
+            return self.disc.read_at(self.start + offset, buf);
+        }
+        let mut done = 0;
+        while done < buf.len() {
+            let position = offset + done as u64;
+            let cluster = position / DATA_CLUSTER as u64;
+            let within = (position % DATA_CLUSTER as u64) as usize;
+            let count = (DATA_CLUSTER - within).min(buf.len() - done);
+            self.load_cluster(cluster)?;
+            let (_, data) = self
+                .encryption
+                .as_ref()
+                .and_then(|encryption| encryption.cluster.as_ref())
+                .ok_or("Wii cluster was not decrypted")?;
+            buf[done..done + count].copy_from_slice(&data[within..within + count]);
+            done += count;
+        }
+        Ok(())
+    }
+}
+impl Data {
+    fn load_cluster(&mut self, cluster: u64) -> Result<(), String> {
+        let Some(encryption) = self.encryption.as_mut() else {
+            return Ok(());
+        };
+        if encryption
+            .cluster
+            .as_ref()
+            .is_some_and(|(cached, _)| *cached == cluster)
+        {
+            return Ok(());
+        }
+        let at = cluster
+            .checked_mul(DISC_CLUSTER as u64)
+            .and_then(|delta| self.start.checked_add(delta))
+            .ok_or("Wii cluster offset overflow")?;
+        let mut raw = vec![0u8; DISC_CLUSTER];
+        self.disc.read_at(at, &mut raw)?;
+        let iv: [u8; 16] = raw[CLUSTER_IV..CLUSTER_IV + 16].try_into().unwrap();
+        aes::cbc_decrypt(&encryption.key, &iv, &mut raw[HASH_LEN..]);
+        encryption.cluster = Some((cluster, raw[HASH_LEN..].to_vec().into_boxed_slice()));
+        Ok(())
     }
     /// Unlocks a retail partition with a host-supplied common-key candidate
     /// or one from the file named by GCX_WII_KEY: the candidate decrypts the
     /// ticket title key, and the title key must decrypt the Wii magic and
     /// disc ID at the start of cluster 0. Key material is never logged,
     /// printed or serialized.
-    fn unlock(&mut self, keys: &[[u8; 16]]) -> Result<(), String> {
+    fn unlock(&mut self, keys: &[[u8; 16]], ticket: &[u8]) -> Result<(), String> {
         let disc = &mut self.disc;
         let name = String::from_utf8_lossy(&disc.header()[..6]).into_owned();
         let unavailable = |reason: &str| {
@@ -549,7 +589,6 @@ impl Partition {
                  file holding it, or use a Wii homebrew DOL or a plain homebrew disc."
             )
         };
-        let ticket = &self.ticket;
         let title_id: [u8; 8] = ticket[TICKET_TITLE_ID..TICKET_TITLE_ID + 8]
             .try_into()
             .unwrap();
@@ -738,7 +777,7 @@ mod tests {
         let mut wii = Wii {
             pointer: None,
             nunchuk: false,
-            mem2: vec![0; MEM2],
+            mem2: crate::space::Ram::new(MEM2),
             storage: Storage::default(),
             message: 0,
             reply: 0,
@@ -828,6 +867,91 @@ mod tests {
         assert_eq!(key_candidates(text), vec![TITLE, COMMON]);
         assert!(key_candidates(b"# 000102030405060708090a0b0c0d0e0f\n").is_empty());
         assert!(key_candidates(b"no keys here").is_empty());
+    }
+
+    #[test]
+    fn the_drive_answers_in_order_and_after_its_time() {
+        let dir = TempDir::new("drive");
+        let (image, plain) = encrypted_image();
+        let path = dir.write("drive.iso", &image);
+        let open = || Partition::open(crate::WiiDisc::open(&path).unwrap(), &[COMMON]).unwrap();
+        let mut m = crate::GameCube::new();
+        m.state.bus.enable_wii();
+        m.state.bus.wii_disc = Some(open());
+        fn send(b: &mut crate::bus::Bus, at: u32, words: [u32; 8]) {
+            for (i, w) in words.iter().enumerate() {
+                b.write(0x9000_0000 + at + 4 * i as u32, 4, *w)
+            }
+            b.write(0xcd00_0034, 4, 1 << 30);
+            b.write(0xcd00_0000, 4, 0x1000_0000 + at);
+            b.write(0xcd00_0004, 4, 0x31);
+            // It has been taken.
+            assert_ne!(b.read(0xcd00_0004, 4) & 2, 0);
+            b.write(0xcd00_0004, 4, 0x32);
+        }
+        /// The request that is answered now and its result.
+        fn answer(b: &mut crate::bus::Bus) -> Option<(u32, i32)> {
+            (b.read(0xcd00_0004, 4) & 4 != 0).then(|| {
+                let at = b.read(0xcd00_0008, 4);
+                b.write(0xcd00_0004, 4, 0x34);
+                let result = b.read(at + 0x8000_0004, 4) as i32;
+                (at - 0x1000_0000, result)
+            })
+        }
+        let b = &mut m.state.bus;
+        for (i, c) in b"/dev/di\0".iter().enumerate() {
+            b.write(0x9000_1f00 + i as u32, 1, u32::from(*c));
+        }
+        send(b, 0x1000, [1, 0, 0, 0x1000_1f00, 0, 0, 0, 0]);
+        let (_, drive) = answer(b).unwrap();
+        // Two reads and a question to the drive.
+        let read = |b: &mut crate::bus::Bus, i: u32, place: u32, len: u32| {
+            let command = 0x1000_2000 + 32 * i;
+            for (at, word) in [(0, 0x7100_0000), (4, len), (8, place / 4)] {
+                b.write(0x8000_0000 + command + at, 4, word);
+            }
+            let out = 0x1010_0000 + i * 0x1_0000;
+            send(
+                b,
+                0x1100 + 32 * i,
+                [6, 0, drive as u32, 0x71, command, 32, out, len],
+            );
+        };
+        read(b, 0, 0x7000, 0x2000);
+        read(b, 1, 0x100, 0x40);
+        send(b, 0x1140, [6, 0, drive as u32, 0x88, 0, 0, 0x1000_3000, 32]);
+        assert_eq!(answer(b), None);
+        assert_eq!(b.read(0x9010_0000, 4), 0);
+        // Files that are not on the disc do not have to wait.
+        send(b, 0x1160, [1, 0, 0, 0x1000_2000, 0, 0, 0, 0]);
+        assert_eq!(answer(b).unwrap().0, 0x1160);
+        // A state in between.
+        let state = m.save_state();
+        for _ in 0..2 {
+            let b = &mut m.state.bus;
+            for (at, place, len) in [(0x1100, 0x7000, 0x2000), (0x1120, 0x100, 0x40)] {
+                let start = b.cycles;
+                b.cycles = b.di_due - 1;
+                b.tick();
+                assert_eq!(answer(b), None);
+                b.cycles += 1;
+                assert!(b.cycles - start > 729_000_000 / 5000);
+                b.tick();
+                assert_eq!(answer(b), Some((at, 1)));
+                let out = 0x9010_0000 + (at - 0x1100) / 32 * 0x1_0000;
+                for i in 0..len {
+                    let right = u32::from(plain[(place + i) as usize]);
+                    assert_eq!(b.read(out + i, 1), right);
+                }
+                assert_eq!(b.read(out + len, 4), 0);
+            }
+            b.cycles = b.di_due;
+            b.tick();
+            assert_eq!(answer(b), Some((0x1140, 1)));
+            assert_eq!(b.read(0x9000_3000, 4), 2);
+            assert_eq!(b.di_due, u64::MAX);
+            m.load_state(&state).unwrap();
+        }
     }
 
     // The only test that touches GCX_WII_KEY, so no other test observes it.

@@ -75,6 +75,10 @@ pub struct State {
     pub next_check: usize,
     /// Quantization registers that were compared with their expected value.
     pub gqr: u8,
+    /// Units that were found to be enabled, for the GameCube.
+    pub unit: u8,
+    /// A value that is the address of the write-gather pipe, as root and offset.
+    pub pipe: Option<(u32, i32)>,
 }
 impl State {
     pub fn new() -> Self {
@@ -94,6 +98,8 @@ impl State {
             checked: [(0, 0, 0, false); 24],
             next_check: 0,
             gqr: 0,
+            unit: 0,
+            pipe: None,
         }
     }
     pub fn known(&self, g: usize) -> Option<u32> {

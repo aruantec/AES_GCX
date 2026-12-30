@@ -2,46 +2,86 @@
 //! rasterizer in FIFO order, with fixed function depth and blending where
 //! they express the PE state. Nothing here is visible to the guest.
 use super::shape::{self, Known};
+use crate::library;
 use crate::material::{ALPHA_OVER_RGB, RGB_OVER_ALPHA};
 use std::{
     collections::{HashMap, VecDeque},
     ops::Range,
+    path::{Path, PathBuf},
     sync::{Arc, Condvar, Mutex, OnceLock},
 };
 use wgpu::*;
 
-const COLOR: TextureFormat = TextureFormat::Bgra8Unorm;
-const DEPTH: TextureFormat = TextureFormat::Depth32Float;
+pub(super) const COLOR: TextureFormat = TextureFormat::Bgra8Unorm;
+pub(super) const DEPTH: TextureFormat = TextureFormat::Depth32Float;
 
 /// Pipeline state of a run of triangles. Depth: bit 0 test, bits 1..3
 /// function, bit 4 write. Bits 5..7 and 8..10 hold the source and destination
 /// blend factors, bit 11 subtracts and bit 12 enables blending. Then the
 /// color and alpha write masks and the shader variant.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub(super) struct Key(u32);
-const TEST: u32 = 1;
-const WRITE: u32 = 16;
+pub(super) struct Key(pub u32);
+pub(super) const TEST: u32 = 1;
+pub(super) const WRITE: u32 = 16;
 const SUBTRACT: u32 = 1 << 11;
 const BLEND: u32 = 1 << 12;
-const RGB: u32 = 1 << 13;
-const ALPHA: u32 = 1 << 14;
+pub(super) const RGB: u32 = 1 << 13;
+pub(super) const ALPHA: u32 = 1 << 14;
 /// The shader reads the destination from a copy of the target.
-const COMPOSE: u32 = 1 << 15;
+pub(super) const COMPOSE: u32 = 1 << 15;
 /// A Z texture provides the depth.
-const TEXTURED: u32 = 1 << 16;
+pub(super) const TEXTURED: u32 = 1 << 16;
 /// Constant alpha follows in its own pass because blending needs the source.
-const ALPHA_PASS: u32 = 1 << 17;
+pub(super) const ALPHA_PASS: u32 = 1 << 17;
 const WIPE: u32 = 1 << 18;
-const EXPAND: u32 = 1 << 19;
+pub(super) const EXPAND: u32 = 1 << 19;
 /// A stage samples an enlarged EFB copy.
-const ENLARGED: u32 = 1 << 20;
-const DEPTH_BITS: u32 = 31;
+pub(super) const ENLARGED: u32 = 1 << 20;
+/// Read the stored colors as RGB8 or as RGBA6, for whole draws only.
+pub(super) const AS_EIGHT: u32 = 1 << 21;
+pub(super) const AS_SIX: u32 = 1 << 22;
+/// Whole draws leave these triangles to the host: the bits of BP 0x00.
+pub(super) const CULL: u32 = 3 << 23;
+/// The shader gives a constant alpha, and blending only concerns the color.
+const CONSTANT: u32 = 1 << 25;
+/// The same in the word of the PE mode, which the host sets.
+pub(super) const CONSTANT_MODE: u32 = 1 << 28;
+const REVIEW: u32 = AS_EIGHT | AS_SIX;
+pub(super) const DEPTH_BITS: u32 = 31;
 const LEQUAL: u32 = TEST | 3 << 1;
-const ALWAYS: u32 = TEST | 7 << 1;
+pub(super) const ALWAYS: u32 = TEST | 7 << 1;
 const fn factors(src: u32, dst: u32) -> u32 {
     BLEND | src << 5 | dst << 8
 }
 
+/// Draws with a constant alpha, whose blending does not need the alpha of the shader. One
+/// pass is enough for them.
+pub(super) fn constant(mode: u32) -> bool {
+    let free = |shift: u32| !matches!(mode >> shift & 7, 4 | 5);
+    mode & 0x3000001 == 0x3000001 && mode & 16 != 0 && (mode & 0x800 != 0 || free(8) && free(5))
+}
+/// The mode word of a logic operation as blending. That is the same if each channel of a
+/// constant source is all zeros or all ones.
+pub(super) fn logic(s: &crate::material::Program) -> Option<u32> {
+    let mode = s.0[4];
+    if mode & 3 != 2 {
+        return None;
+    }
+    let (keep, flip) = s.logic_masks()?;
+    let full = |v: u32| v.to_be_bytes()[1..].iter().all(|c| matches!(c, 0 | 255));
+    let varies = mode & 0x3000000 == 0x2000000 && mode & 16 != 0;
+    if varies || !full(keep) || !full(flip) {
+        return None;
+    }
+    let factors = match mode >> 12 & 15 {
+        // AND, XOR and OR.
+        1 => 2 << 5,
+        6 => 3 << 8 | 3 << 5,
+        7 => 1 << 8 | 1 << 5,
+        _ => return None,
+    };
+    Some(mode & !0xffe3 | 1 | factors)
+}
 impl Key {
     /// Classify the PE state of a packed material.
     pub fn of(m: &[u32]) -> Self {
@@ -87,7 +127,9 @@ impl Key {
             } else if (src, dst) != (1, 0) {
                 k |= factors(src, dst);
             }
-            if k & BLEND != 0 && alpha && mode & 0x1000000 != 0 {
+            if mode & CONSTANT_MODE != 0 {
+                k |= CONSTANT
+            } else if k & BLEND != 0 && alpha && mode & 0x1000000 != 0 {
                 if k & SUBTRACT == 0 && (src > 5 || dst > 5) {
                     return compose;
                 }
@@ -105,13 +147,16 @@ impl Key {
     pub fn sampling(self, enlarged: bool) -> Self {
         Self(self.0 | if enlarged { ENLARGED } else { 0 })
     }
-    /// Whether draws can use a shader for their own program. Blending in the
-    /// shader is rare and always takes the general one.
+    /// Whether the fixed functions of the host do the blending and the culling.
     pub fn specializes(self) -> bool {
         self.0 & COMPOSE == 0
     }
+    /// Whether this is the state of a draw, and not of a change to the whole target.
+    fn drawn(self) -> bool {
+        self.0 >> 26 == 0 && self.0 & (WIPE | EXPAND | REVIEW | ALPHA_PASS) == 0
+    }
     /// The same draw with the PE stage in the shader.
-    fn composed(self) -> Self {
+    pub fn composed(self) -> Self {
         Self(self.0 & (DEPTH_BITS | TEXTURED) | RGB | ALPHA | COMPOSE)
     }
     /// An essential pipeline with the closest depth test.
@@ -125,12 +170,22 @@ impl Key {
         };
         Self(test | RGB | ALPHA | COMPOSE)
     }
-    fn wipe(flags: u32) -> Self {
+    pub fn composes(self) -> bool {
+        self.0 & COMPOSE != 0
+    }
+    pub fn seed() -> Self {
+        Self(EXPAND | RGB | ALPHA | ALWAYS | WRITE)
+    }
+    pub fn review(eight: bool) -> Self {
+        Self(if eight { AS_EIGHT } else { AS_SIX } | RGB | ALPHA)
+    }
+    pub fn wipe(flags: u32) -> Self {
         let keep = |bit: u32, on: u32| if flags >> bit & 1 == 0 { on } else { 0 };
         Self(WIPE | keep(24, RGB) | keep(25, ALPHA) | keep(26, ALWAYS | WRITE))
     }
     fn descriptor(
         self,
+        whole: bool,
     ) -> (
         &'static str,
         &'static str,
@@ -138,12 +193,14 @@ impl Key {
         ColorTargetState,
     ) {
         let k = self.0;
-        let vertex = if k & (WIPE | EXPAND) != 0 {
-            "wholeTarget"
-        } else {
-            "project"
+        let vertex = match k & (WIPE | EXPAND | REVIEW) {
+            0 if whole => "place",
+            0 => "project",
+            _ => "wholeTarget",
         };
-        let fragment = match k & (WIPE | EXPAND | COMPOSE | TEXTURED) {
+        let fragment = match k & (WIPE | EXPAND | REVIEW | COMPOSE | TEXTURED) {
+            AS_EIGHT => "asEight",
+            AS_SIX => "asSix",
             WIPE => "wipe",
             EXPAND => "expand",
             COMPOSE => "compose",
@@ -190,7 +247,9 @@ impl Key {
             _ => BlendFactor::OneMinusDstAlpha,
         };
         let component = |alpha| {
-            if k & SUBTRACT != 0 {
+            if alpha && k & CONSTANT != 0 {
+                BlendComponent::REPLACE
+            } else if k & SUBTRACT != 0 {
                 BlendComponent {
                     src_factor: BlendFactor::One,
                     dst_factor: BlendFactor::One,
@@ -237,6 +296,11 @@ impl From<Key> for Draw {
 }
 
 const SHADER: &str = concat!(include_str!("raster.wgsl"), include_str!("enhanced.wgsl"));
+/// The same for draws whose vertices the GPU reads itself.
+fn whole_shader() -> String {
+    let shared = shape::without(include_str!("raster.wgsl"), &["exact", "native"]);
+    shared + include_str!("paint.wgsl")
+}
 
 /// Pipelines compile on worker threads and appear when they are ready.
 /// Their number and state do not depend on the scale.
@@ -248,55 +312,53 @@ struct Shared {
     pack: OnceLock<Option<ComputePipeline>>,
     pack_layout: BindGroupLayout,
     shapes: Known,
+    /// The source behind specialized shaders.
+    shader: String,
+    whole: bool,
     state: Mutex<State>,
     wake: Condvar,
-}
-/// A specialized shader somebody waits for.
-struct Wanted {
-    draw: Draw,
-    long: bool,
-    /// Native pixels drawn without it.
-    pixels: u64,
 }
 #[derive(Default)]
 struct State {
     queue: VecDeque<Draw>,
-    /// Specialized shaders come after the queue, those with the most use
-    /// first. Compiling slows a game down a little, so one worker takes them
-    /// in turn. The others only help with those that fill the picture often.
-    wanted: Vec<Wanted>,
-    busy: usize,
+    /// Specialized shaders come after the queue, those with the most use first: the
+    /// native pixels that the general shader has drawn instead of them. It takes the
+    /// graphics chip ten times as long, so several workers share the list.
+    wanted: HashMap<Draw, u64>,
+    /// General pipelines that no draw has asked for yet.
+    rest: VecDeque<Draw>,
     /// Requested pipelines. The value is empty until a worker finishes.
     all: HashMap<Draw, Option<Option<RenderPipeline>>>,
     closed: bool,
 }
 impl State {
-    const URGENT: u64 = 24 * 640 * 528;
+    /// What to compile next, and whether a game runs next to it by now.
     fn next(&mut self) -> Option<(Draw, bool)> {
         if let Some(draw) = self.queue.pop_front() {
             return Some((draw, false));
         }
-        let (i, _) = self
-            .wanted
-            .iter()
-            .enumerate()
-            .filter(|(_, w)| self.busy == 0 || !w.long && w.pixels >= Self::URGENT)
-            .max_by_key(|(_, w)| w.pixels)?;
-        self.busy += 1;
-        Some((self.wanted.swap_remove(i).draw, true))
+        let most = self.wanted.iter().max_by_key(|(_, pixels)| **pixels);
+        let draw = match most.map(|(draw, _)| *draw) {
+            Some(draw) => {
+                self.wanted.remove(&draw);
+                draw
+            }
+            None => self.rest.pop_front()?,
+        };
+        Some((draw, true))
     }
 }
 impl Shared {
     fn compile(&self, Draw { key, shape }: Draw) -> RenderPipeline {
         let special = (shape != 0).then(|| {
             let shape = self.shapes.lock().unwrap()[shape as usize - 1].clone();
-            let source = shape::source(SHADER, &shape);
+            let source = shape::source(&self.shader, &shape);
             self.device.create_shader_module(ShaderModuleDescriptor {
                 label: Some("GX specialized draw"),
                 source: ShaderSource::Wgsl(source.into()),
             })
         });
-        let (vertex, fragment, depth, target) = key.descriptor();
+        let (vertex, fragment, depth, target) = key.descriptor(self.whole);
         let constants = [("ENLARGED", f64::from(key.0 >> 20 & 1))];
         self.device
             .create_render_pipeline(&RenderPipelineDescriptor {
@@ -317,7 +379,14 @@ impl Shared {
                         ..Default::default()
                     },
                 }),
-                primitive: Default::default(),
+                primitive: PrimitiveState {
+                    cull_mode: match (key.0 & CULL) >> 23 {
+                        1 => Some(Face::Front),
+                        2 => Some(Face::Back),
+                        _ => None,
+                    },
+                    ..Default::default()
+                },
                 multisample: Default::default(),
                 multiview_mask: None,
                 cache: None,
@@ -352,21 +421,23 @@ impl Shared {
         })
     }
     fn work(&self) {
-        self.pack.get_or_init(|| {
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.compile_pack())).ok()
-        });
+        if !self.whole {
+            self.pack.get_or_init(|| {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.compile_pack())).ok()
+            });
+        }
         let mut behind = false;
         let mut state = self.state.lock().unwrap();
         loop {
             if state.closed {
                 return;
             }
-            let Some((draw, special)) = state.next() else {
+            let Some((draw, later)) = state.next() else {
                 state = self.wake.wait(state).unwrap();
                 continue;
             };
             drop(state);
-            if special && !behind {
+            if later && !behind {
                 // From now on a game runs next to this thread.
                 #[cfg(all(windows, target_arch = "x86_64"))]
                 crate::placement::stay_behind();
@@ -375,23 +446,35 @@ impl Shared {
             let result =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.compile(draw))).ok();
             state = self.state.lock().unwrap();
-            state.busy -= usize::from(special);
             state.all.insert(draw, Some(result));
         }
     }
 }
 pub(super) struct Pipelines {
     shared: Arc<Shared>,
-    bindings: BindGroupLayout,
+    pub bindings: BindGroupLayout,
     ready: HashMap<Draw, RenderPipeline>,
     /// Always or never use specialized shaders, without waiting for them.
     #[cfg(test)]
     pub force: Option<bool>,
     /// Native pixels drawn so far by programs without their own shader.
     wanted: HashMap<Draw, u64>,
+    library: Option<Library>,
+}
+/// The list of specialized shaders for the next session.
+struct Library {
+    path: PathBuf,
+    /// Those of earlier sessions, with the number of sessions since their last use.
+    old: HashMap<Draw, u32>,
+    /// Shaders of this session in the file.
+    saved: usize,
+    fields: u32,
 }
 impl Drop for Pipelines {
     fn drop(&mut self) {
+        if let Some(save) = self.save() {
+            save()
+        }
         // Workers leave after their current pipeline. Nobody waits for them.
         if let Ok(mut state) = self.shared.state.lock() {
             state.closed = true;
@@ -402,7 +485,7 @@ impl Drop for Pipelines {
 impl Pipelines {
     /// Keys every picture needs before the enhanced target can start: the
     /// native planes, clears and shader blending for the usual depth modes.
-    fn essential() -> impl Iterator<Item = Key> {
+    fn essential(whole: bool) -> impl Iterator<Item = Key> {
         let depth = [LEQUAL | WRITE, LEQUAL, ALWAYS | WRITE];
         let compose = [0]
             .into_iter()
@@ -417,14 +500,25 @@ impl Pipelines {
         .chain(compose.map(|z| z | COMPOSE | RGB | ALPHA))
         .map(Key)
         .chain((1..7).map(|keep| Key::wipe(keep << 24)))
-    }
-    /// Combinations most scenes draw with. Others compile on first use.
-    fn common() -> impl Iterator<Item = Key> {
-        let blends = [0, factors(4, 5), factors(4, 1), factors(1, 1)];
-        [LEQUAL | WRITE, LEQUAL, 0].into_iter().flat_map(move |z| {
-            blends
+        .chain(
+            [true, false]
                 .into_iter()
-                .flat_map(move |b| [RGB, RGB | ALPHA].map(|mask| Key(z | b | mask)))
+                .filter(move |_| whole)
+                .map(Key::review),
+        )
+    }
+    /// Combinations most scenes draw with. What a draw asks for overtakes them, and until
+    /// then an essential pipeline blends in the shader.
+    fn common(whole: bool) -> impl Iterator<Item = Key> {
+        let blends = [0, factors(4, 5), factors(4, 1), factors(1, 1)];
+        // Most draws hide their back faces.
+        let sides = [0, 2 << 23].into_iter().take(1 + usize::from(whole));
+        sides.flat_map(move |side| {
+            [LEQUAL | WRITE, LEQUAL, 0].into_iter().flat_map(move |z| {
+                blends
+                    .into_iter()
+                    .flat_map(move |b| [RGB, RGB | ALPHA].map(|mask| Key(side | z | b | mask)))
+            })
         })
     }
     /// Shader blending for every other depth mode. The picture doesn't wait
@@ -436,8 +530,9 @@ impl Pipelines {
             })
         })
     }
-    pub fn new(device: &Device, shapes: Known) -> Self {
-        let source = format!("{SHADER}{}", include_str!("general.wgsl"));
+    pub fn new(device: &Device, shapes: Known, whole: bool) -> Self {
+        let shader = if whole { whole_shader() } else { SHADER.into() };
+        let source = format!("{shader}{}", include_str!("general.wgsl"));
         let module = device.create_shader_module(ShaderModuleDescriptor {
             label: Some("GX enhanced draw"),
             source: ShaderSource::Wgsl(source.into()),
@@ -505,9 +600,14 @@ impl Pipelines {
             immediate_size: 0,
         });
         let mut state = State::default();
-        for key in Self::essential().chain(Self::common()).chain(Self::rare()) {
+        for key in Self::essential(whole) {
             if state.all.insert(key.into(), None).is_none() {
                 state.queue.push_back(key.into());
+            }
+        }
+        for key in Self::common(whole).chain(Self::rare()) {
+            if state.all.insert(key.into(), None).is_none() {
+                state.rest.push_back(key.into());
             }
         }
         let shared = Arc::new(Shared {
@@ -517,11 +617,13 @@ impl Pipelines {
             pack: OnceLock::new(),
             pack_layout,
             shapes,
+            shader,
+            whole,
             state: Mutex::new(state),
             wake: Condvar::new(),
         });
         let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
-        for i in 0..(cores / 4).clamp(1, 4) {
+        for i in 0..(cores / 2).clamp(1, 8) {
             let shared = Arc::clone(&shared);
             // Without any worker the picture stays native.
             let _ = std::thread::Builder::new()
@@ -535,13 +637,88 @@ impl Pipelines {
             #[cfg(test)]
             force: None,
             wanted: HashMap::new(),
+            library: None,
         }
+    }
+    /// Compiles what earlier sessions of the game have drawn with, and keeps the file up
+    /// to date from now on.
+    pub fn open(&mut self, path: &Path, shapes: &mut shape::Shapes) {
+        if self.library.as_ref().is_some_and(|l| l.path == path) {
+            return;
+        }
+        let mut old = HashMap::new();
+        for (age, key, shape) in library::read(path) {
+            let key = Key(key);
+            if key.drawn()
+                && let Some(shape) = shapes.restore(&shape)
+            {
+                old.insert(Draw { key, shape }, age.saturating_add(1));
+            }
+        }
+        let mut state = self.shared.state.lock().unwrap();
+        for draw in old.keys() {
+            if state.all.len() < Self::MOST && !state.all.contains_key(draw) {
+                state.all.insert(*draw, None);
+                state.wanted.insert(*draw, 0);
+            }
+        }
+        drop(state);
+        self.shared.wake.notify_all();
+        self.library = Some(Library {
+            path: path.into(),
+            old,
+            saved: 0,
+            fields: 0,
+        });
+    }
+    /// The next field. Now and then the list goes into its file, as a program can also end
+    /// without a word.
+    pub fn field(&mut self) {
+        if let Some(l) = &mut self.library {
+            l.fields += 1;
+            if l.fields % 1800 == 0
+                && let Some(save) = self.save()
+            {
+                let _ = std::thread::Builder::new().spawn(save);
+            }
+        }
+    }
+    /// The work of writing the list if this session has something new for it.
+    fn save(&mut self) -> Option<impl FnOnce() + Send + 'static> {
+        let library = self.library.as_mut()?;
+        let drawn = self.ready.keys().chain(self.wanted.keys());
+        let mut list: HashMap<Draw, u32> = drawn
+            .filter(|d| d.shape != 0)
+            .map(|draw| (*draw, 0))
+            .collect();
+        if list.len() <= library.saved {
+            return None;
+        }
+        library.saved = list.len();
+        for (draw, age) in &library.old {
+            if *age < library::SESSIONS {
+                list.entry(*draw).or_insert(*age);
+            }
+        }
+        let known = self.shared.shapes.lock().unwrap();
+        let mut list: Vec<library::Entry> = list
+            .into_iter()
+            .map(|(d, age)| (age, d.key.0, known[d.shape as usize - 1].to_vec()))
+            .collect();
+        drop(known);
+        list.sort_unstable();
+        list.truncate(library::MOST);
+        let path = library.path.clone();
+        Some(move || {
+            // Without the file the next session compiles again.
+            let _ = library::write(&path, &list);
+        })
     }
     pub fn progress(&self) -> Progress {
         Progress(self.shared.clone())
     }
     /// A finished pipeline. An unknown one moves to the front of the queue.
-    fn get(&mut self, key: Key) -> Option<&RenderPipeline> {
+    pub fn get(&mut self, key: Key) -> Option<&RenderPipeline> {
         let key = Draw::from(key);
         if !self.ready.contains_key(&key) {
             let mut state = self.shared.state.lock().unwrap();
@@ -555,13 +732,17 @@ impl Pipelines {
                     let known = known.is_some();
                     if known {
                         // A worker may already be busy with it.
-                        let Some(i) = state.queue.iter().position(|&k| k == key) else {
-                            return None;
-                        };
-                        if i == 0 {
+                        let place = |q: &VecDeque<Draw>| q.iter().position(|&k| k == key);
+                        if let Some(i) = place(&state.queue) {
+                            if i == 0 {
+                                return None;
+                            }
+                            state.queue.remove(i);
+                        } else if let Some(i) = place(&state.rest) {
+                            state.rest.remove(i);
+                        } else {
                             return None;
                         }
-                        state.queue.remove(i);
                     } else {
                         state.all.insert(key, None);
                     }
@@ -573,9 +754,8 @@ impl Pipelines {
         }
         self.ready.get(&key)
     }
-    /// The shader made for a program, once it exists. Programs which fill a
-    /// noticeable part of the picture get one behind all other pipelines.
-    fn special(&mut self, draw: Draw, pixels: u64) -> Option<RenderPipeline> {
+    /// The shader made for a program, once it exists. The first draw asks for it.
+    pub fn special(&mut self, draw: Draw, pixels: u64) -> Option<RenderPipeline> {
         if draw.shape == 0 {
             return None;
         }
@@ -590,30 +770,21 @@ impl Pipelines {
             return Some(p.clone());
         }
         let drawn = self.wanted.entry(draw).or_default();
-        let before = *drawn;
         *drawn += pixels;
-        if *drawn < Self::NOTICEABLE {
-            return None;
-        }
         let drawn = *drawn;
         let mut state = self.shared.state.lock().unwrap();
-        if before < Self::NOTICEABLE && state.all.len() < Self::MOST {
-            let long = shape::is_long(&self.shared.shapes.lock().unwrap()[draw.shape as usize - 1]);
-            state.all.insert(draw, None);
-            state.wanted.push(Wanted {
-                draw,
-                long,
-                pixels: drawn,
-            });
-            self.shared.wake.notify_one();
+        let Some(known) = state.all.get(&draw) else {
+            if state.all.len() < Self::MOST {
+                state.all.insert(draw, None);
+                state.wanted.insert(draw, drawn);
+                self.shared.wake.notify_one();
+            }
             return None;
-        }
-        let Some(pipeline) = state.all.get(&draw)?.clone() else {
-            if let Some(w) = state.wanted.iter_mut().find(|w| w.draw == draw) {
-                w.pixels = drawn;
-                if before < State::URGENT && drawn >= State::URGENT {
-                    self.shared.wake.notify_one();
-                }
+        };
+        let Some(pipeline) = known.clone() else {
+            // Nobody has started with it if it is still in the list.
+            if let Some(pixels) = state.wanted.get_mut(&draw) {
+                *pixels = drawn;
             }
             return None;
         };
@@ -623,15 +794,19 @@ impl Pipelines {
         self.ready.insert(draw, pipeline.clone());
         Some(pipeline)
     }
-    /// One full picture.
-    const NOTICEABLE: u64 = 640 * 528;
-    const MOST: usize = 2048;
+    /// Pipelines at the same time. Further programs use the general shader.
+    const MOST: usize = 4096;
     fn plain(key: Key) -> Key {
         Key(key.0 & !ENLARGED)
     }
     /// The pipeline to draw with now. While a blended one compiles, blend in
     /// the shader instead of waiting.
-    fn usable(&mut self, key: Key) -> (Key, RenderPipeline) {
+    pub fn usable(&mut self, key: Key) -> (Key, RenderPipeline) {
+        #[cfg(test)]
+        if self.force.is_some() && self.get(key).is_none() {
+            let made = self.shared.compile(key.into());
+            self.ready.insert(key.into(), made);
+        }
         // The native texture stands in for an enlarged one as well.
         let plain = Self::plain(key);
         for k in [key, plain, key.composed(), key.nearest()] {
@@ -647,15 +822,14 @@ impl Pipelines {
 /// pipelines.
 pub(super) struct Progress(Arc<Shared>);
 impl Progress {
-    /// Whether the enhanced target can start, or that a shader failed. The
-    /// common pipelines come first so that the picture starts complete.
+    /// Whether the enhanced target can start, or that a shader failed.
     pub fn start(&self) -> Option<bool> {
         let state = self.0.state.lock().unwrap();
-        if Pipelines::essential().any(|key| matches!(state.all[&key.into()], Some(None))) {
+        let whole = self.0.whole;
+        if Pipelines::essential(whole).any(|key| matches!(state.all[&key.into()], Some(None))) {
             return Some(false);
         }
-        Pipelines::essential()
-            .chain(Pipelines::common())
+        Pipelines::essential(whole)
             .all(|key| state.all[&key.into()].is_some())
             .then_some(true)
     }
@@ -827,7 +1001,7 @@ impl Target {
             copy,
             depth,
         };
-        let (_, expand) = pipelines.usable(Key(EXPAND | RGB | ALPHA | ALWAYS | WRITE));
+        let (_, expand) = pipelines.usable(Key::seed());
         let mut pass = target.pass(encoder);
         pass.set_pipeline(&expand);
         pass.set_bind_group(0, &seed, &[]);
@@ -1011,8 +1185,26 @@ impl Target {
 mod tests {
     use super::*;
     #[test]
+    fn shaders_of_whole_draws_are_valid() {
+        use wgpu::naga;
+        let shader = whole_shader();
+        let general = format!("{shader}{}", include_str!("general.wgsl"));
+        let mut m = shape::tests::program();
+        let mut texts = vec![general, shape::source(&shader, &shape::outline(&m))];
+        m[7] = 0;
+        texts.push(shape::source(&shader, &shape::outline(&m)));
+        for text in texts {
+            let module = naga::front::wgsl::parse_str(&text)
+                .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&text)));
+            let all = naga::valid::ValidationFlags::all();
+            naga::valid::Validator::new(all, naga::valid::Capabilities::all())
+                .validate(&module)
+                .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&text)));
+        }
+    }
+    #[test]
     fn every_depth_mode_falls_back_to_an_essential_pipeline() {
-        let essential: Vec<_> = Pipelines::essential().collect();
+        let essential: Vec<_> = Pipelines::essential(false).collect();
         for k in 0..1 << 17 {
             if k & TEST == 0 && k & (DEPTH_BITS | TEXTURED) != 0 {
                 continue;

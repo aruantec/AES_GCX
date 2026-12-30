@@ -1,12 +1,14 @@
 //! Streaming GX FIFO, transform, clipping and native-resolution rasterization.
 use crate::mem::{Mem, MemMut};
+#[cfg(feature = "host-gpu")]
+use crate::raster::paint::{self, Painter};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 #[path = "place.rs"]
 mod place;
 #[cfg(feature = "host-gpu")]
 #[path = "seam.rs"]
-mod seam;
+pub(crate) mod seam;
 use place::{Place, Placer, Spot};
 const WIDTH: usize = 640;
 const HEIGHT: usize = 528;
@@ -350,6 +352,10 @@ pub(crate) struct Gx {
     #[cfg(feature = "host-gpu")]
     #[serde(skip)]
     pub engine: Option<crate::raster::Engine>,
+    /// Draws on the GPU without decoding vertices here.
+    #[cfg(feature = "host-gpu")]
+    #[serde(skip)]
+    pub painter: Option<Box<Painter>>,
     #[cfg(feature = "host-gpu")]
     #[serde(skip)]
     seams: seam::Seams,
@@ -386,14 +392,14 @@ pub(crate) struct Gx {
     packet: Vec<u8>,
     need: usize,
     remaining: u16,
-    kind: u8,
+    pub(crate) kind: u8,
     vertices: Vec<Vertex>,
     #[serde(skip)]
-    attributes: Option<[Attr; 13]>,
+    pub(crate) attributes: Option<[Attr; 13]>,
     #[serde(skip)]
     attribute_format: u8,
     #[serde(skip)]
-    attribute_bytes: usize,
+    pub(crate) attribute_bytes: usize,
     // Generators of the current draw whose divisor varies over a triangle.
     #[serde(skip)]
     pub(crate) projective: u8,
@@ -471,6 +477,8 @@ impl Gx {
             #[cfg(feature = "host-gpu")]
             engine: None,
             #[cfg(feature = "host-gpu")]
+            painter: None,
+            #[cfg(feature = "host-gpu")]
             seams: Default::default(),
             transformed: Vec::new(),
             strip: Strip::default(),
@@ -535,24 +543,6 @@ impl Gx {
             && self.packet.len() < self.need.max(1)
             && (self.remaining == 0 || self.need > 0)
     }
-    /// A payload can be copied at once when it cannot complete a command
-    /// until its last byte. Earlier packet boundaries can issue RAM reads.
-    #[inline]
-    pub fn can_accept_payload(&self, n: usize) -> bool {
-        (!self.packet.is_empty() || self.remaining != 0) && self.packet.len() + n <= self.need
-    }
-    #[inline]
-    pub fn payload<const N: usize>(&mut self, data: [u8; N], ram: &mut MemMut<'_>) {
-        debug_assert!(self.can_accept_payload(N));
-        if trace_gx() {
-            data.iter().for_each(|&b| record(b));
-        }
-        self.packet.extend_from_slice(&data);
-        self.bytes += N as u64;
-        if self.packet.len() == self.need {
-            self.complete(ram, false);
-        }
-    }
     /// Count a command or vertex GX cannot use. GCX_TRACE_GX prints the
     /// first 200 with the opcode or vertex descriptor.
     fn reject(&mut self, why: &str, value: u32) {
@@ -582,8 +572,35 @@ impl Gx {
             }
         }
     }
-    pub fn feed(&mut self, byte: u8, ram: &mut MemMut<'_>) {
-        self.push(byte, ram, false)
+    /// Commands from the FIFO.
+    pub fn feed(&mut self, mut bytes: &[u8], ram: &mut MemMut<'_>) {
+        #[cfg(feature = "host-gpu")]
+        if self.painter.is_some() && self.remaining != 0 {
+            bytes = self.vertices(bytes, ram.view());
+        }
+        while let Some(&first) = bytes.first() {
+            if self.packet.is_empty() && self.remaining == 0 {
+                self.push(first, ram, false);
+                bytes = &bytes[1..];
+                continue;
+            }
+            #[cfg(feature = "host-gpu")]
+            if self.remaining != 0 && self.painter.is_some() {
+                bytes = self.vertices(bytes, ram.view());
+                continue;
+            }
+            let n = bytes.len().min(self.need - self.packet.len());
+            let (now, rest) = bytes.split_at(n);
+            bytes = rest;
+            if trace_gx() {
+                now.iter().for_each(|&b| record(b));
+            }
+            self.packet.extend_from_slice(now);
+            self.bytes += n as u64;
+            if self.packet.len() == self.need {
+                self.complete(ram, false);
+            }
+        }
     }
     fn push(&mut self, byte: u8, ram: &mut MemMut<'_>, nested: bool) {
         self.bytes += 1;
@@ -652,6 +669,12 @@ impl Gx {
                 self.attributes = None;
                 let (reg, value) = (self.packet[1], word(&self.packet[2..]));
                 trace_event(|| format!("cp {reg:#04x} = {value:08x} at {}", self.bytes));
+                #[cfg(feature = "host-gpu")]
+                if let Some(p) = &mut self.painter
+                    && self.cp[reg as usize] != value
+                {
+                    p.dirty |= paint::FORMAT
+                }
                 self.cp[reg as usize] = value
             }
             0x10 if self.packet.len() >= 5 => {
@@ -665,6 +688,8 @@ impl Gx {
                 {
                     engine.reset_program()
                 }
+                #[cfg(feature = "host-gpu")]
+                self.note_xf(base, |g, i| g.packet[5..].as_chunks().0.get(i).copied());
                 for (i, v) in self.packet[5..].as_chunks::<4>().0.iter().enumerate() {
                     if let Some(reg) = self.xf.get_mut(base + i) {
                         *reg = word(v)
@@ -682,6 +707,11 @@ impl Gx {
                     engine.reset_program()
                 }
                 let count = (cmd >> 12) + 1;
+                self.expect(at..at + 4 * count, ram);
+                #[cfg(feature = "host-gpu")]
+                if let Some(data) = ram.get(at..at + 4 * count) {
+                    self.note_xf(cmd & 4095, |_, i| data.as_chunks().0.get(i).copied());
+                }
                 let regs = &mut self.xf[cmd & 4095..][..count];
                 if let Some(data) = ram.get(at..at + 4 * count) {
                     for (reg, v) in regs.iter_mut().zip(data.as_chunks().0) {
@@ -713,6 +743,8 @@ impl Gx {
                 }
                 self.recent.push_back(v);
                 let reg = (v >> 24) as usize;
+                #[cfg(feature = "host-gpu")]
+                let old = self.bp[reg];
                 self.bp[reg] = (self.bp[reg] & !self.mask) | (v & self.mask);
                 if (0xe0..=0xe7).contains(&reg) {
                     let dest = if v & 0x800000 == 0 {
@@ -720,7 +752,24 @@ impl Gx {
                     } else {
                         &mut self.konst
                     };
+                    #[cfg(feature = "host-gpu")]
+                    if let Some(p) = &mut self.painter
+                        && dest[reg - 0xe0] != self.bp[reg]
+                    {
+                        p.dirty |= paint::PROGRAM
+                    }
                     dest[reg - 0xe0] = self.bp[reg]
+                }
+                #[cfg(feature = "host-gpu")]
+                if let Some(p) = &mut self.painter
+                    && old != self.bp[reg]
+                {
+                    p.dirty |= match reg {
+                        0x20 | 0x21 | 0x59 => paint::PLACE,
+                        // Copies, tokens, texture memory and the write mask.
+                        0x22..=0x24 | 0x44..=0x75 | 0xe0..=0xe7 | 0xfe => 0,
+                        _ => paint::PROGRAM,
+                    }
                 }
                 self.mask = if reg == 254 { v & 0xffffff } else { 0xffffff };
                 match reg {
@@ -728,6 +777,9 @@ impl Gx {
                     0x66 => {
                         if let Some(engine) = &mut self.engine {
                             engine.invalidate()
+                        }
+                        if let Some(p) = &mut self.painter {
+                            p.recheck()
                         }
                     }
                     0x65 => {
@@ -741,6 +793,10 @@ impl Gx {
                             #[cfg(feature = "host-gpu")]
                             if let Some(engine) = &mut self.engine {
                                 engine.invalidate()
+                            }
+                            #[cfg(feature = "host-gpu")]
+                            if let Some(p) = &mut self.painter {
+                                p.recheck()
                             }
                         }
                     }
@@ -780,6 +836,13 @@ impl Gx {
             }
             let start = std::time::Instant::now();
             let copies = self.copy_ns;
+            #[cfg(feature = "host-gpu")]
+            if self.painter.is_some() {
+                self.listed(range, ram);
+                self.lists_ns +=
+                    (start.elapsed().as_nanos() as u64).saturating_sub(self.copy_ns - copies);
+                return;
+            }
             self.list(range, ram);
             self.lists_ns +=
                 (start.elapsed().as_nanos() as u64).saturating_sub(self.copy_ns - copies);
@@ -799,11 +862,216 @@ impl Gx {
             self.attributes = Some(layout);
         }
         self.need = self.attribute_bytes;
-        self.projective = self.projective_texgens();
         trace_event(|| format!("  vertex size {}", self.need));
         if self.need == 0 {
             self.remaining = 0;
             self.reject("empty vertex format", self.cp[0x50])
+        }
+        #[cfg(feature = "host-gpu")]
+        if let Some(p) = &mut self.painter {
+            // The shader divides everything by Q.
+            self.projective = 0;
+            p.kind(op & 7);
+            self.review();
+            return;
+        }
+        self.projective = self.projective_texgens();
+    }
+    #[cfg(feature = "host-gpu")]
+    pub fn attach(&mut self, renderer: crate::raster::Renderer, scale: u32) {
+        (self.engine, self.painter) = (None, None);
+        match renderer {
+            crate::raster::Renderer::Exact(e) => self.engine = Some(e),
+            crate::raster::Renderer::Painter(p) => self.painter = Some(p),
+        }
+        self.set_scale(scale)
+    }
+    #[cfg(feature = "host-gpu")]
+    pub fn set_scale(&mut self, k: u32) {
+        if let Some(e) = &mut self.engine {
+            e.set_scale(k)
+        }
+        if let Some(p) = &mut self.painter {
+            p.set_scale(k)
+        }
+    }
+    #[cfg(feature = "host-gpu")]
+    pub fn scanout(&self, v: &crate::video::Scanout) -> Option<crate::raster::Image> {
+        match &self.painter {
+            Some(p) => p.scanout(v),
+            None => self.engine.as_ref()?.scanout(v),
+        }
+    }
+    #[cfg(feature = "host-gpu")]
+    pub fn scanout_trace(&self, v: &crate::video::Scanout) -> String {
+        match (&self.painter, &self.engine) {
+            (Some(p), _) => p.scanout_trace(v),
+            (_, Some(e)) => e.scanout_trace(v),
+            _ => "no engine".into(),
+        }
+    }
+    /// Notes what a write to the transform unit changes.
+    #[cfg(feature = "host-gpu")]
+    fn note_xf(&mut self, base: usize, value: impl Fn(&Self, usize) -> Option<[u8; 4]>) {
+        if self.painter.is_none() {
+            return;
+        }
+        let mut bits = 0;
+        for i in 0.. {
+            let (Some(v), Some(&old)) = (value(self, i), self.xf.get(base + i)) else {
+                break;
+            };
+            if u32::from_be_bytes(v) != old {
+                bits |= match base + i {
+                    0..0x100 => paint::POSITIONS,
+                    0x400..0x460 => paint::NORMALS,
+                    0x500..0x600 => paint::POST,
+                    0x600..0x680 => paint::LIGHTS,
+                    0x1009 | 0x103f..=0x1047 => paint::REGISTERS | paint::PROGRAM,
+                    0x1000..0x1058 => paint::REGISTERS,
+                    _ => 0,
+                }
+            }
+        }
+        if let Some(p) = &mut self.painter {
+            p.dirty |= bits
+        }
+    }
+    /// The next draw reads stored samples in the format of its own.
+    #[cfg(feature = "host-gpu")]
+    fn review(&mut self) {
+        let alias = crate::material::efb_alias(self);
+        if alias != 0
+            && self.remaining != 0
+            && let Some(p) = &mut self.painter
+        {
+            p.review(
+                &self.efb,
+                &self.depth,
+                alias == crate::material::RGB_OVER_ALPHA,
+            );
+            self.stored_format = (self.bp[0x43] & 7) as u8 + 1;
+            p.dirty |= paint::PROGRAM;
+        }
+    }
+    /// Vertices from the FIFO for the GPU.
+    #[cfg(feature = "host-gpu")]
+    fn vertices<'a>(&mut self, bytes: &'a [u8], ram: Mem<'_>) -> &'a [u8] {
+        let mut p = self.painter.take().unwrap();
+        if !p.is_open() {
+            if !self.packet.is_empty() || self.attributes.is_none() || !self.vertices.is_empty() {
+                // Another engine or a state had started with it.
+                self.projective = 0;
+                let layout = self.layout();
+                self.attribute_format = self.kind & 7;
+                self.attribute_bytes = layout.iter().map(|a| a.bytes()).sum();
+                self.attributes = Some(layout);
+                self.need = self.attribute_bytes;
+                p.kind(self.kind & 7);
+            }
+            // Vertices of a state are not in the format of its draw any more. The rest of
+            // that draw is left out, once.
+            let lost = !self.vertices.is_empty();
+            self.vertices.clear();
+            let kind = if lost { 0xb8 } else { self.kind };
+            p.begin(kind, self.remaining.into(), self.need.max(1), self.odd);
+            let part = std::mem::take(&mut self.packet);
+            p.vertices(self, &part, ram);
+        }
+        let before = bytes.len();
+        let (rest, left) = p.vertices(self, bytes, ram);
+        self.bytes += (before - rest.len()) as u64;
+        self.remaining = left as u16;
+        self.count(&mut p);
+        self.painter = Some(p);
+        rest
+    }
+    #[cfg(feature = "host-gpu")]
+    fn count(&mut self, p: &mut Painter) {
+        let (triangles, rejected) = std::mem::take(&mut p.made);
+        self.triangles += triangles;
+        self.rejected += rejected;
+    }
+    /// A display list for the GPU. Its vertices stay where they are.
+    #[cfg(feature = "host-gpu")]
+    #[inline(never)]
+    fn listed(&mut self, range: std::ops::Range<usize>, ram: &mut MemMut<'_>) {
+        let mut at = range.start;
+        while at < range.end {
+            let bytes = &ram[at..range.end];
+            match bytes[0] {
+                0 => {
+                    let n = bytes.iter().take_while(|&&b| b == 0).count();
+                    self.bytes += n as u64;
+                    at += n;
+                }
+                op @ 0x80..=0xbf if bytes.len() >= 3 => {
+                    let count = short(&bytes[1..]);
+                    self.begin_draw(op, count as u16);
+                    self.bytes += 3;
+                    at += 3;
+                    if self.remaining == 0 {
+                        continue;
+                    }
+                    let len = count * self.need;
+                    if range.end - at < len {
+                        // The rest comes through the FIFO.
+                        self.vertices(&ram[at..range.end], ram.view());
+                        return;
+                    }
+                    let mut p = self.painter.take().unwrap();
+                    p.listed(self, op, at, count, ram.view());
+                    self.painter = Some(p);
+                    self.remaining = 0;
+                    self.bytes += len as u64;
+                    at += len;
+                }
+                _ => {
+                    if let Some(len) = command_len(bytes) {
+                        self.packet.extend_from_slice(&bytes[..len]);
+                        self.bytes += len as u64;
+                        at += len;
+                        self.complete(ram, true);
+                    } else {
+                        let byte = bytes[0];
+                        self.push(byte, ram, true);
+                        at += 1;
+                    }
+                }
+            }
+        }
+        if let Some(mut p) = self.painter.take() {
+            self.count(&mut p);
+            self.painter = Some(p);
+        }
+    }
+    /// Before a state is written: planes and an unfinished draw in their usual form.
+    /// `resume` goes on.
+    #[cfg(feature = "host-gpu")]
+    pub fn suspend(&mut self, ram: &mut MemMut<'_>) {
+        let Some(mut p) = self.painter.take() else {
+            self.flush();
+            self.settle(ram, true);
+            return;
+        };
+        if let Some((whole, part, odd)) = p.split(self, ram.view()) {
+            for packet in whole.chunks_exact(self.need) {
+                if let Some(v) = self.vertex(packet, ram.view()) {
+                    self.vertices.push(v)
+                }
+            }
+            self.packet = part;
+            self.odd = odd;
+        }
+        p.settle(ram);
+        self.painter = Some(p);
+        self.flush();
+    }
+    #[cfg(feature = "host-gpu")]
+    pub fn resume(&mut self) {
+        if self.painter.as_ref().is_some_and(|p| p.is_open()) {
+            self.vertices.clear();
+            self.packet.clear();
         }
     }
     #[inline(never)]
@@ -1368,6 +1636,38 @@ impl Gx {
             matrices,
         })
     }
+    /// Where a vertex lies, in pixels, and its distance.
+    #[cfg(feature = "host-gpu")]
+    pub fn corner(&self, packet: &[u8], ram: Mem<'_>) -> Option<[f32; 3]> {
+        let attr = &self.attributes.as_ref()?[1];
+        let vat = self.cp[0x70 + (self.kind & 7) as usize];
+        let own = self.cp[0x50] & 1 != 0;
+        let matrix = if own {
+            packet[0].into()
+        } else {
+            self.xf[0x1018]
+        } & 63;
+        let data = packet.get((self.cp[0x50] & 511).count_ones() as usize..)?;
+        let s = match attr.mode {
+            1 => data.get(..attr.size)?,
+            _ => {
+                let index = if attr.mode == 2 {
+                    data[0].into()
+                } else {
+                    short(data)
+                };
+                let at = self.array(0, index);
+                ram.get(at..at + attr.size)?
+            }
+        };
+        let read = |i: usize| match s.get(i * attr.unit..) {
+            Some(s) if !s.is_empty() => component(s, attr.ty, vat >> 4 & 31),
+            _ => 0.,
+        };
+        let eye = self.eye_space([read(0), read(1), read(2)], matrix);
+        let [x, y, _, w] = self.viewport(eye);
+        Some([x / w, y / w, w])
+    }
     #[inline(never)]
     fn needs_secondary_coords(&self) -> bool {
         self.xf[0x103f] > 1 || self.xf[0x1040] >> 7 & 31 > 5
@@ -1606,25 +1906,9 @@ impl Gx {
             }
         }
 
-        let mut normal_tex = None;
         let mut q = [0.; 8];
         for k in 0..count {
             let config = self.xf[0x1040 + k];
-            // Normal-based environment maps follow the vertex's normal
-            // matrix. Reuse its result across generators on the same vertex.
-            let normal = if config >> 7 & 31 == 1 {
-                *normal_tex.get_or_insert_with(|| {
-                    let start = 0x400 + (matrix as usize & 31) * 3;
-                    std::array::from_fn(|j| {
-                        dot(
-                            normal,
-                            std::array::from_fn(|i| f32::from_bits(self.xf[start + 3 * j + i])),
-                        )
-                    })
-                })
-            } else {
-                normal
-            };
             let st = match config >> 4 & 7 {
                 2 => [rgb[0] / 255., rgb[1] / 255.],
                 3 => [extra[6] / 255., extra[7] / 255.],
@@ -1982,6 +2266,12 @@ impl Gx {
         if let Some(engine) = &mut self.engine {
             engine.land(Some(ram), display)
         }
+        #[cfg(feature = "host-gpu")]
+        if let Some(p) = &mut self.painter
+            && !p.is_lazy()
+        {
+            p.settle(ram)
+        }
         #[cfg(not(feature = "host-gpu"))]
         let _ = (ram, display);
     }
@@ -1994,10 +2284,28 @@ impl Gx {
         {
             engine.land(Some(ram), true)
         }
+        #[cfg(feature = "host-gpu")]
+        if self.painter.is_some() {
+            self.fetch(range, ram)
+        }
         #[cfg(not(feature = "host-gpu"))]
         let _ = (range, ram);
     }
+    /// Somebody is about to read this range.
+    pub fn fetch(&mut self, range: std::ops::Range<usize>, ram: &mut MemMut<'_>) {
+        #[cfg(feature = "host-gpu")]
+        if let Some(p) = &mut self.painter {
+            p.fetch(range, ram)
+        }
+        #[cfg(not(feature = "host-gpu"))]
+        let _ = (range, ram);
+    }
+    /// Brings the planes to the CPU.
     pub fn flush(&mut self) {
+        #[cfg(feature = "host-gpu")]
+        if let Some(p) = &mut self.painter {
+            p.planes(&mut self.efb, &mut self.depth)
+        }
         #[cfg(feature = "host-gpu")]
         if let Some(engine) = &mut self.engine {
             engine.flush(&mut self.efb, &mut self.depth)
@@ -2008,6 +2316,10 @@ impl Gx {
         let extent = self.bp[0x4a] as usize;
         let (x, y) = (start & 1023, start >> 10 & 1023);
         if x >= WIDTH || y >= HEIGHT {
+            #[cfg(feature = "host-gpu")]
+            if self.painter.is_some() {
+                return;
+            }
             self.flush();
             return;
         }
@@ -2032,6 +2344,57 @@ impl Gx {
         let depth = self.bp[0x40] & 16 != 0;
         let clearing = self.bp[0x52] & 0x800 != 0 && (rgb || alpha || depth);
         let rows = (((height - 1) * 256) / step + 1).min(1024);
+        #[cfg(feature = "host-gpu")]
+        if let Some(mut p) = self.painter.take() {
+            let planes = (&self.efb[..], &self.depth[..]);
+            let cmd = self.bp[0x52];
+            let sample = 1 + (cmd >> 9 & 1) as usize;
+            let format = if display { 16 } else { cmd >> 4 & 7 | cmd & 8 };
+            let (row, count) = match format {
+                16 => (width / 2 * 4, rows),
+                _ => {
+                    let (tw, th) = match format {
+                        0 => (8, 8),
+                        1 | 2 | 7..=10 => (8, 4),
+                        _ => (4, 4),
+                    };
+                    let tile = if format == 6 { 64 } else { 32 };
+                    let columns = (width / sample).div_ceil(tw).min(stride / tile);
+                    (columns * tile, (height / sample).div_ceil(th))
+                }
+            };
+            if stride >= row {
+                let transfer = paint::Transfer {
+                    rect: [x, y, width, height],
+                    step: if display { step } else { sample },
+                    format: format | if !display && cmd & 0x8000 != 0 { 32 } else { 0 },
+                    // The display never shows depth.
+                    pixel_format: if display { 0 } else { self.bp[0x43] & 7 } | alias,
+                    dest,
+                    stride,
+                    row,
+                    rows: count,
+                };
+                p.copy(planes, &transfer, ram.view());
+            }
+            if display {
+                p.capture(dest, stride, [x, y, width, rows, step], alias);
+                self.copies += 1;
+            }
+            if clearing {
+                let format = self.bp[0x43] & 7;
+                if rgb && format < 3 && width * height >= WIDTH * HEIGHT / 4 {
+                    self.stored_format = format as u8 + 1;
+                } else {
+                    clear = crate::material::efb_store(clear, alias);
+                }
+                let keep = (!rgb as u32) << 24 | (!alpha as u32) << 25 | (!depth as u32) << 26;
+                let z = self.bp[0x51] & 0xffffff;
+                p.clear(planes, [x, y, width, height], clear, z, keep);
+            }
+            self.painter = Some(p);
+            return;
+        }
         #[cfg(not(feature = "host-gpu"))]
         let encoded = false;
         #[cfg(feature = "host-gpu")]
@@ -2132,7 +2495,7 @@ impl Gx {
             }
             #[cfg(feature = "host-gpu")]
             if let Some(engine) = &mut self.engine {
-                engine.capture(ram.view(), dest, stride, [x, y, width, rows, step])
+                engine.capture(ram.view(), dest, stride, [x, y, width, rows, step], alias)
             }
             self.copies += 1
         }
@@ -2170,15 +2533,15 @@ impl Gx {
     }
 }
 #[derive(Default, Copy, Clone)]
-struct Attr {
-    mode: u32,
-    size: usize,
-    ty: u32,
-    unit: usize,
+pub(crate) struct Attr {
+    pub mode: u32,
+    pub size: usize,
+    pub ty: u32,
+    pub unit: usize,
     triple: bool,
 }
 impl Attr {
-    fn bytes(self) -> usize {
+    pub fn bytes(self) -> usize {
         match self.mode {
             0 => 0,
             1 => self.size,
@@ -3110,7 +3473,10 @@ mod rendering_tests {
             ram[18] = normal;
             a.list(0..64, &mut MemMut::from(&mut ram[..]));
             for i in 0..64 {
-                b.feed(ram[i], &mut MemMut::from(&mut ram[..]))
+                {
+                    let byte = [ram[i]];
+                    b.feed(&byte, &mut MemMut::from(&mut ram[..]))
+                }
             }
             assert!(bincode::serialize(&a).unwrap() == bincode::serialize(&b).unwrap());
         }
@@ -3169,7 +3535,10 @@ mod rendering_tests {
             }
             fast.list(0..160, &mut MemMut::from(&mut ram[..]));
             for j in 0..160 {
-                reference.feed(ram[j], &mut MemMut::from(&mut ram[..]))
+                {
+                    let byte = [ram[j]];
+                    reference.feed(&byte, &mut MemMut::from(&mut ram[..]))
+                }
             }
             if step == 0 {
                 assert_eq!(fast.plans[0].decoded.as_ref().unwrap().values.len(), 24);
@@ -3224,7 +3593,10 @@ mod rendering_tests {
             }
             fast.list(0..64, &mut MemMut::from(&mut ram[..]));
             for i in 0..64 {
-                reference.feed(ram[i], &mut MemMut::from(&mut ram[..]))
+                {
+                    let byte = [ram[i]];
+                    reference.feed(&byte, &mut MemMut::from(&mut ram[..]))
+                }
             }
             assert!(bincode::serialize(&fast).unwrap() == bincode::serialize(&reference).unwrap());
         }
@@ -3268,9 +3640,9 @@ mod rendering_tests {
         bytes.extend_from_slice(&[0, 0, 0, 0x98, 0, 0]);
         let end = bytes.len() - 1;
         a.list(0..end, &mut MemMut::from(&mut bytes[..]));
-        a.feed(bytes[end], &mut MemMut::from(&mut [][..]));
+        a.feed(&bytes[end..=end], &mut MemMut::from(&mut [][..]));
         for byte in bytes {
-            b.feed(byte, &mut MemMut::from(&mut [][..]));
+            b.feed(&[byte], &mut MemMut::from(&mut [][..]));
         }
         assert!(a.efb.iter().any(|&v| v != 0));
         assert!(bincode::serialize(&a).unwrap() == bincode::serialize(&b).unwrap());
@@ -3296,7 +3668,7 @@ mod rendering_tests {
         assert_eq!(core.state.bus.gx.vertices[0].extra, [0.; 18])
     }
     #[test]
-    fn high_texgens_and_normal_matrix_survive_state() {
+    fn high_texgens_use_the_plain_normal_and_survive_state() {
         let mut core = crate::GameCube::new();
         let g = &mut core.state.bus.gx;
         g.xf[0x103f] = 8;
@@ -3311,7 +3683,9 @@ mod rendering_tests {
             ..Default::default()
         };
         let v = g.transform::<false>(input, &mut None).unwrap();
-        assert_eq!(&v.extra[10..12], &[0.25, 0.5]);
+        // The normal matrix is for the light alone. A texture matrix gets the normal as
+        // the vertex has it, and games put the rotation of the model into that matrix.
+        assert_eq!(&v.extra[10..12], &[0.5, 0.25]);
         assert_eq!(&v.extra[16..], &[0.2, 0.4]);
         g.vertices.push(v);
         let state = core.save_state();
@@ -3736,8 +4110,8 @@ mod rendering_tests {
             for (x, color) in [(0., 0xf800u16), (16., 0x07e0)] {
                 data[32..34].copy_from_slice(&color.to_be_bytes());
                 for cmd in [0x64000001u32, 0x65004000] {
-                    target.feed(0x61, &mut MemMut::from(&mut data[..]));
-                    target.payload(cmd.to_be_bytes(), &mut MemMut::from(&mut data[..]));
+                    target.feed(&[0x61], &mut MemMut::from(&mut data[..]));
+                    target.feed(&cmd.to_be_bytes(), &mut MemMut::from(&mut data[..]));
                 }
                 target.triangle(
                     point(x, 0., 1., c),

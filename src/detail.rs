@@ -5,9 +5,12 @@
 use std::ops::Range;
 
 struct Entry {
-    /// Guest memory of the native copy and the bytes in one row of tiles.
+    /// Guest memory of the native copy and the bytes from one row of tiles to the next.
     range: Range<usize>,
     stride: usize,
+    /// Bytes in each row of tiles and the rows that the enlarged version has. A copy may
+    /// fill only a corner of the texture, and leaves the rest of an earlier one alone.
+    filled: [usize; 2],
     /// Bytes in the buffer, empty while there is no enlarged version.
     at: Range<usize>,
     /// Sampled since the last copy to this place.
@@ -40,25 +43,35 @@ impl Details {
     pub fn is_empty(&self) -> bool {
         self.list.is_empty()
     }
-    /// A copy is about to replace `range`. Returns the byte offset for its
-    /// enlarged version if there should be one.
-    pub fn store(&mut self, range: Range<usize>, stride: usize, able: bool) -> Option<usize> {
+    /// A copy is about to replace `rows` rows of tiles with `row` bytes each. Returns
+    /// the byte offset for its enlarged version if there should be one.
+    pub fn store(
+        &mut self,
+        start: usize,
+        [row, rows, stride]: [usize; 3],
+        able: bool,
+    ) -> Option<usize> {
         self.clock += 1;
         let known = self
             .list
             .iter()
-            .position(|e| e.range == range && e.stride == stride)
+            .position(|e| e.range.start == start && e.stride == stride)
             .map(|i| self.list.swap_remove(i));
-        self.list
-            .retain(|e| e.range.start >= range.end || range.start >= e.range.end);
+        let mut filled = [row, rows];
         let (at, ignored) = known.map_or((0..0, 0), |e| {
             let ignored = if e.wanted { 0 } else { e.ignored + 1 };
+            if !e.at.is_empty() && e.filled[0] >= row && e.filled[1] >= rows {
+                filled = e.filled
+            }
             (e.at, ignored.min(Self::PATIENCE))
         });
-        let len = range.len() * self.k * self.k;
+        let range = start..start + (filled[1] - 1) * stride + filled[0];
+        self.list
+            .retain(|e| e.range.start >= range.end || range.start >= e.range.end);
+        let len = stride * filled[1] * self.k * self.k;
         let at = if !able || ignored == Self::PATIENCE {
             0..0
-        } else if at.len() == len {
+        } else if at.len() >= len {
             at
         } else {
             self.room(len).map_or(0..0, |p| p..p + len)
@@ -70,6 +83,7 @@ impl Details {
         self.list.push(Entry {
             range,
             stride,
+            filled,
             at,
             wanted: false,
             ignored,
@@ -113,22 +127,24 @@ impl Details {
         self.list
             .retain(|e| e.range.start >= range.end || range.start >= e.range.end);
     }
-    /// The shader address of the enlarged version of a texture whose tiles
-    /// are exactly the ones of a copy.
-    pub fn find(&mut self, base: usize, desc: u32) -> Option<u32> {
+    /// The shader address of the enlarged version of a texture whose rows of tiles are
+    /// as far apart as the ones of a copy, and the columns and rows of texels which it
+    /// has, 0 for all of them. The shader takes others from the native texture.
+    pub fn find(&mut self, base: usize, desc: u32) -> Option<[u32; 2]> {
         let e = self.list.iter_mut().find(|e| e.range.start == base)?;
         let (tw, th, size) = crate::material::layout(desc);
         let (w, h) = ((desc as usize & 1023) + 1, (desc as usize >> 10 & 1023) + 1);
         let row = w.div_ceil(tw) * size;
-        // A partial tile at the right would move the rows of an enlarged
-        // texture apart.
-        if !w.is_multiple_of(tw) || row != e.stride || row * h.div_ceil(th) > e.range.len() {
+        if row != e.stride {
             return None;
         }
+        let part = |have: usize, all: usize| if have < all { have as u32 } else { 0 };
+        let columns = part(e.filled[0] / size * tw, w);
+        let rows = part(e.filled[1] * th, h);
         e.wanted = true;
         self.clock += 1;
         e.used = self.clock;
-        (!e.at.is_empty()).then(|| e.at.start as u32 | Self::FLAG)
+        (!e.at.is_empty()).then(|| [e.at.start as u32 | Self::FLAG, columns | rows << 16])
     }
 }
 
@@ -138,19 +154,26 @@ mod tests {
     // 64x32 RGB565: 16 tiles of 32 bytes in 8 rows.
     const DESC: u32 = 4 << 20 | 31 << 10 | 63;
     const LEN: usize = 16 * 32 * 8;
+    const TIGHT: [usize; 3] = [512, 8, 512];
+    fn whole(at: usize) -> Option<[u32; 2]> {
+        Some([at as u32 | Details::FLAG, 0])
+    }
     fn details() -> Details {
         Details::new(4, (LEN * 16 * 3) as u64)
     }
     #[test]
     fn only_the_texture_of_an_unchanged_copy_has_an_enlarged_version() {
         let mut d = details();
-        let at = d.store(0x1000..0x1000 + LEN, 512, true).unwrap();
-        assert_eq!(d.find(0x1000, DESC), Some(at as u32 | Details::FLAG));
-        // Fewer rows keep the layout, another width or address does not.
-        assert!(d.find(0x1000, DESC - (16 << 10)).is_some());
+        let at = d.store(0x1000, TIGHT, true).unwrap();
+        assert_eq!(d.find(0x1000, DESC), whole(at));
+        // Fewer rows and a partial tile at the right keep the layout, another width or
+        // address does not.
+        assert_eq!(d.find(0x1000, DESC - (16 << 10)), whole(at));
+        assert_eq!(d.find(0x1000, DESC - 1), whole(at));
         assert_eq!(d.find(0x1000, DESC - 32), None);
-        assert_eq!(d.find(0x1000, DESC - 1), None);
-        assert_eq!(d.find(0x1000, DESC + (4 << 10)), None);
+        // The rows behind the copy are native.
+        let taller = d.find(0x1000, DESC + (4 << 10)).unwrap();
+        assert_eq!(taller, [at as u32 | Details::FLAG, 32 << 16]);
         assert_eq!(d.find(0x1020, DESC), None);
         d.touch(&(0x0..0x1000));
         assert!(d.find(0x1000, DESC).is_some());
@@ -158,9 +181,29 @@ mod tests {
         assert_eq!(d.find(0x1000, DESC), None);
     }
     #[test]
+    fn a_copy_into_a_corner_leaves_the_rest_of_an_earlier_one() {
+        let mut d = details();
+        // Half of the columns and rows of the texture.
+        let corner = [256, 4, 512];
+        let at = d.store(0x1000, corner, true).unwrap();
+        let part = Some([at as u32 | Details::FLAG, 32 | 16 << 16]);
+        assert_eq!(d.find(0x1000, DESC), part);
+        // The rest stays when the corner is replaced, until the guest writes there.
+        let at = d.store(0x1000, TIGHT, true).unwrap();
+        assert_eq!(d.find(0x1000, DESC), whole(at));
+        assert_eq!(d.store(0x1000, corner, true), Some(at));
+        assert_eq!(d.find(0x1000, DESC), whole(at));
+        d.touch(&(0x1000 + LEN - 4..0x1000 + LEN));
+        assert_eq!(d.find(0x1000, DESC), None);
+        // More columns but fewer rows: only the last copy counts.
+        d.store(0x1000, [256, 8, 512], true).unwrap();
+        d.store(0x1000, [512, 4, 512], true).unwrap();
+        assert_eq!(d.find(0x1000, DESC).unwrap()[1], 16 << 16);
+    }
+    #[test]
     fn copies_nobody_samples_stop_costing_time_until_a_draw_wants_them() {
         let mut d = details();
-        let copy = |d: &mut Details| d.store(0..LEN, 512, true).is_some();
+        let copy = |d: &mut Details| d.store(0, TIGHT, true).is_some();
         assert!(
             (0..6)
                 .map(|_| copy(&mut d))
@@ -173,7 +216,7 @@ mod tests {
             assert!(d.find(0, DESC).is_some());
         }
         // Without shaders there is nothing to sample yet.
-        assert_eq!(d.store(0..LEN, 512, false), None);
+        assert_eq!(d.store(0, TIGHT, false), None);
         assert_eq!(d.find(0, DESC), None);
         assert!(copy(&mut d));
     }
@@ -182,16 +225,16 @@ mod tests {
         let mut d = details();
         let at = |i: usize| i * 0x10000;
         for i in 0..3 {
-            assert!(d.store(at(i)..at(i) + LEN, 512, true).is_some());
+            assert!(d.store(at(i), TIGHT, true).is_some());
         }
         assert!(d.find(at(0), DESC).is_some());
-        assert!(d.store(at(3)..at(3) + LEN, 512, true).is_some());
+        assert!(d.store(at(3), TIGHT, true).is_some());
         let left = [0, 1, 2, 3].map(|i| d.find(at(i), DESC));
         assert!(left[0].is_some() && left[1].is_none() && left[2].is_some() && left[3].is_some());
         assert!(left[0] != left[2] && left[2] != left[3] && left[0] != left[3]);
-        assert_eq!(d.store(at(4)..at(4) + 4 * LEN, 512, true), None);
+        assert_eq!(d.store(at(4), [512, 32, 512], true), None);
         // An overlapping copy replaces what it overwrites.
-        assert!(d.store(at(3) + 512..at(3) + 1024, 512, true).is_some());
+        assert!(d.store(at(3) + 512, [512, 1, 512], true).is_some());
         assert_eq!(d.find(at(3), DESC), None);
     }
 }

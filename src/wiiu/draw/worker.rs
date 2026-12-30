@@ -178,8 +178,33 @@ pub(super) enum Command {
         size: [u32; 2],
         row: u32,
         rows: u32,
-        reply: Sender<Vec<u8>>,
+        reply: Sender<Contents>,
     },
+}
+/// What the host copies for the front. The front waits itself, so that this thread can go
+/// on with the next batch.
+pub(super) struct Contents {
+    buffer: w::Buffer,
+    id: w::SubmissionIndex,
+    row: u32,
+    rows: u32,
+}
+impl Contents {
+    /// Waits for the copy and gives the rows without padding.
+    pub fn wait(self, device: &w::Device) -> Vec<u8> {
+        self.buffer.slice(..).map_async(w::MapMode::Read, |_| {});
+        let _ = device.poll(w::PollType::Wait {
+            submission_index: Some(self.id),
+            timeout: None,
+        });
+        let mut out = Vec::with_capacity((self.row * self.rows) as usize);
+        if let Ok(bytes) = self.buffer.slice(..).get_mapped_range() {
+            for line in bytes.chunks_exact(self.row.next_multiple_of(256) as usize) {
+                out.extend_from_slice(&line[..self.row as usize]);
+            }
+        }
+        out
+    }
 }
 
 #[derive(Default)]
@@ -337,7 +362,7 @@ impl Drop for Worker {
 }
 
 /// Contents for the guest: the buffer, bytes of a row, rows and who waits for them.
-type Reading<'a> = (w::Buffer, u32, u32, &'a Sender<Vec<u8>>);
+type Reading<'a> = (w::Buffer, u32, u32, &'a Sender<Contents>);
 
 struct Back {
     device: w::Device,
@@ -410,10 +435,15 @@ impl Back {
                     let (width, height) = (texture.width(), texture.height());
                     let mut encoder = self.device.create_command_encoder(&Default::default());
                     let size = [width, height];
-                    let read =
-                        self.read(&mut encoder, &info(&texture, 0, 0), size, width * 4, height);
-                    let id = self.queue.submit([encoder.finish()]);
-                    let _ = reply.send(self.fetch(&read, id, width * 4, height));
+                    let row = width * 4;
+                    let buffer = self.read(&mut encoder, &info(&texture, 0, 0), size, row, height);
+                    let contents = Contents {
+                        buffer,
+                        id: self.queue.submit([encoder.finish()]),
+                        row,
+                        rows: height,
+                    };
+                    let _ = reply.send(contents.wait(&self.device));
                 }
             }
         }
@@ -440,20 +470,6 @@ impl Back {
         });
         encoder.copy_texture_to_buffer(from.wgpu(), layout(&buffer, pitch, rows), extent(size));
         buffer
-    }
-    fn fetch(&self, buffer: &w::Buffer, id: w::SubmissionIndex, row: u32, rows: u32) -> Vec<u8> {
-        buffer.slice(..).map_async(w::MapMode::Read, |_| {});
-        let _ = self.device.poll(w::PollType::Wait {
-            submission_index: Some(id),
-            timeout: None,
-        });
-        let mut out = Vec::with_capacity((row * rows) as usize);
-        if let Ok(bytes) = buffer.slice(..).get_mapped_range() {
-            for line in bytes.chunks_exact(row.next_multiple_of(256) as usize) {
-                out.extend_from_slice(&line[..row as usize]);
-            }
-        }
-        out
     }
 
     fn batch(&mut self, batch: &Batch) {
@@ -538,7 +554,12 @@ impl Back {
             let _ = send.send((buffer, id.clone()));
         }
         for (buffer, row, rows, reply) in reads {
-            let _ = reply.send(self.fetch(&buffer, id.clone(), row, rows));
+            let _ = reply.send(Contents {
+                buffer,
+                id: id.clone(),
+                row,
+                rows,
+            });
         }
         if batch.swap {
             // Never more than two pictures ahead of the host.

@@ -21,7 +21,7 @@ pub const LOD: u32 = 1 << 30;
 pub const SECONDARY: u32 = 1 << 31;
 // Stage word 0 keeps host flags above the 24-bit color combiner.
 const LINEAR: u32 = 1 << 24;
-const UPPER: u32 = 1 << 26;
+pub const UPPER: u32 = 1 << 26;
 const MAGNIFY: u32 = 1 << 27;
 pub const NEEDS_LOD: u32 = 1 << 28;
 const TRILINEAR: u32 = 1 << 29;
@@ -403,6 +403,30 @@ impl Program {
         Self(s)
     }
 }
+/// An indirect map and the texture it moves often share their texel edges. A
+/// small step, larger than the rounding of both, puts samples right at an edge
+/// behind it in both of them.
+fn texels(uv: [f32; 2], stage: &[u32]) -> [f32; 2] {
+    const EDGE: f32 = 1. / (1 << 20) as f32;
+    let size = [stage[6] & 65535, stage[6] >> 16];
+    std::array::from_fn(|i| (uv[i] + EDGE) * (size[i] + 1) as f32)
+}
+#[test]
+fn a_map_and_its_texture_change_over_together() {
+    let mut plane = [0; STAGE];
+    let mut map = [0; STAGE];
+    plane[6] = 447 << 16 | 639;
+    map[6] = 3 << 16 | 79;
+    for column in 1..80 {
+        // Around an edge which both share, and farther away from it.
+        let edge = column as f32 / 80.;
+        let near = [edge.next_down(), edge, edge.next_up()];
+        for u in near.into_iter().chain([-3e-3, -3e-5, 3e-5, 3e-3].map(|d| edge + d)) {
+            let [a, b] = [texels([u, 0.], &plane), texels([u, 0.], &map)];
+            assert_eq!((a[0] / 8.).floor(), b[0].floor(), "{column}");
+        }
+    }
+}
 pub fn compare(code: u32, a: u32, b: u32) -> bool {
     match code & 7 {
         0 => false,
@@ -487,9 +511,9 @@ impl<'a> Material<'a> {
             for i in (0..=pass).rev() {
                 let prev = &s[HEADER + i * STAGE..];
                 let (st, offset, add) = self.stage_offset(uv, prev);
-                let scale = [prev[6] & 65535, prev[6] >> 16];
+                let place = texels(st, prev);
                 for j in 0..2 {
-                    delta[j] += st[j] * (scale[j] + 1) as f32 + offset[j];
+                    delta[j] += place[j] + offset[j];
                 }
                 if !add {
                     break;
@@ -522,7 +546,8 @@ impl<'a> Material<'a> {
             return (st, [0.; 2], false);
         }
         let m = &stage[distance..];
-        let [_, g, b, a] = self.texel(uv[coord_index(m)], m, [0.; 2], 0, m[0] & LINEAR != 0);
+        let place = texels(uv[coord_index(m)], m);
+        let [_, g, b, a] = self.texel([0.; 2], m, place, 0, m[0] & LINEAR != 0);
         let cmd = m[7];
         let mut abg = [a, b, g];
         for (i, c) in abg.iter_mut().enumerate() {

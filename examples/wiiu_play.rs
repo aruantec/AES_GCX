@@ -112,6 +112,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut presses = Vec::new();
     let mut moves: Vec<(String, [u64; 4])> = Vec::new();
     let mut scales: Vec<(u64, u32)> = Vec::new();
+    #[cfg(feature = "host-gpu")]
+    let mut drawn = [0; 2];
     let (mut pace, mut watch) = (false, 0u64);
     // Fields that take longer than this in ms are listed.
     let mut slow = 0.;
@@ -305,6 +307,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 stop = Some(e);
                 break;
             }
+        }
+        #[cfg(feature = "host-gpu")]
+        if let Some(size) = app.texture().map(|t| t.size())
+            && [size.width, size.height] != drawn
+        {
+            drawn = [size.width, size.height];
+            println!("field {count}: picture of {} x {}", drawn[0], drawn[1]);
         }
         #[cfg(feature = "host-gpu")]
         if pace {

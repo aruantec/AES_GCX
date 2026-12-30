@@ -9,24 +9,24 @@ const FLOATS: u32 = 0x1200_0000;
 const WINDOW: u32 = 0x1_0000;
 const AROUND: u32 = 0x8000;
 
-struct Rng(u64);
+pub(crate) struct Rng(pub u64);
 impl Rng {
-    fn next(&mut self) -> u32 {
+    pub(crate) fn next(&mut self) -> u32 {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;
         (self.0.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 32) as u32
     }
-    fn below(&mut self, n: u32) -> u32 {
+    pub(crate) fn below(&mut self, n: u32) -> u32 {
         (u64::from(self.next()) * u64::from(n) >> 32) as u32
     }
-    fn one(&mut self, list: &[u32]) -> u32 {
+    pub(crate) fn one(&mut self, list: &[u32]) -> u32 {
         list[self.below(list.len() as u32) as usize]
     }
-    fn chance(&mut self, percent: u32) -> bool {
+    pub(crate) fn chance(&mut self, percent: u32) -> bool {
         self.below(100) < percent
     }
-    fn int(&mut self) -> u32 {
+    pub(crate) fn int(&mut self) -> u32 {
         match self.below(8) {
             0 => self.one(&[0, 1, 2, u32::MAX, 1 << 31, i32::MAX as u32, 31, 32, 63]),
             1 => self.below(64),
@@ -35,7 +35,7 @@ impl Rng {
             _ => self.next(),
         }
     }
-    fn double(&mut self) -> u64 {
+    pub(crate) fn double(&mut self) -> u64 {
         match self.below(12) {
             0 => [
                 0,
@@ -59,7 +59,7 @@ impl Rng {
             _ => (f32::from_bits(self.single()) as f64).to_bits(),
         }
     }
-    fn single(&mut self) -> u32 {
+    pub(crate) fn single(&mut self) -> u32 {
         match self.below(10) {
             0 => self.one(&[
                 0,
@@ -89,13 +89,13 @@ fn xform(op: u32, d: u32, a: u32, b: u32, x: u32, rc: u32) -> u32 {
 }
 
 /// Integer registers 20 to 23 are addresses, 24 to 26 small offsets.
-struct Maker {
-    r: Rng,
-    len: u32,
-    floats: bool,
-    wild: bool,
+pub(crate) struct Maker {
+    pub r: Rng,
+    pub len: u32,
+    pub floats: bool,
+    pub wild: bool,
     /// Uses all registers.
-    wide: bool,
+    pub wide: bool,
 }
 impl Maker {
     fn reg(&mut self) -> u32 {
@@ -135,7 +135,7 @@ impl Maker {
         };
         (to.min(self.len - 1).wrapping_sub(at)).wrapping_mul(4)
     }
-    fn instruction(&mut self, at: u32) -> u32 {
+    pub(crate) fn instruction(&mut self, at: u32) -> u32 {
         let kind = self.r.below(100);
         match kind {
             0..=8 => self.branch(at),
@@ -1406,6 +1406,37 @@ fn quantizers_that_keep_changing_stay_exact() {
         assert_eq!(bench.check(seed, &code, 6000, seed & 1 != 0), None);
     }
     assert!(bench.jit.stats.reasons[reason::STALE as usize] >= 32);
+}
+
+/// Neither a register for quantization, nor an instruction that is not translated, nor the
+/// end of a time slice leaves much of a loop to the interpreter.
+#[test]
+fn the_interpreter_executes_only_what_it_has_to() {
+    let Some(mut bench) = Bench::new() else {
+        return;
+    };
+    let mut code = Vec::from(li(22, FLOATS));
+    code.extend(li(7, 0x0004_0004));
+    let top = code.len() as i32;
+    let more = |code: &mut Vec<u32>| {
+        for i in 0..40 {
+            code.push(form(14, 8 + i % 4, 8 + i % 4, 3 * i + 1));
+        }
+    };
+    code.push(xform(31, 7, 912 & 31, 912 >> 5, 467, 0));
+    code.push(56 << 26 | 1 << 21 | 22 << 16 | 16);
+    more(&mut code);
+    // SRR0.
+    code.push(xform(31, 7, 26, 0, 467, 0));
+    more(&mut code);
+    code.push(18 << 26 | ((top - code.len() as i32) * 4) as u32 & 0x3ff_fffc);
+    let (mut executed, mut interpreted) = (0, 0);
+    for seed in 1..20 {
+        assert_eq!(bench.check(seed, &code, 60_000, true), None);
+        executed += 60_000;
+        interpreted += std::mem::take(&mut bench.jit.stats.interpreted);
+    }
+    assert!(interpreted * 10 < executed, "{interpreted} of {executed}");
 }
 
 /// Every kind of access step by step over both ends of the memory.

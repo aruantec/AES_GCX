@@ -93,7 +93,7 @@ fn predicted_voice_block_requires_the_same_table_and_coefficients() {
 enum Task {
     Voices(Box<Batch>),
     Ax {
-        ram: Vec<u8>,
+        ram: crate::space::Ram,
         pointer: u32,
         words: u16,
         active: u64,
@@ -197,7 +197,7 @@ impl Worker {
     pub fn ax(
         &mut self,
         mixer: &mut Mixer,
-        ram: &mut Vec<u8>,
+        ram: &mut crate::space::Ram,
         aram: &Aram,
         pointer: u32,
         words: u16,

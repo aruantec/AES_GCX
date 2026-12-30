@@ -24,7 +24,8 @@
 //!   least half down) are its stick, C and Z. The C stick points, or tilts
 //!   while TILT is held. Z shakes the remote: about 3 g at 6 Hz for two
 //!   reports per field. The other core buttons stay in place.
-//! - MINUS and HOME press those core buttons in both mappings.
+//! - MINUS and HOME press those core buttons in both mappings. C shakes a
+//!   remote without a Nunchuk.
 //! - The picture of the sensor bar is two dots 200 subpixels apart, symmetric
 //!   about the aim. Accelerometer values use the EEPROM calibration block at
 //!   0x16, its copy at 0x20, or the fallback.
@@ -226,22 +227,17 @@ impl Remote {
     }
     /// 10-bit accelerometer values: +-1 g tilt from the C stick and 1 g of
     /// gravity on Z, plus up to 1 g more from the R trigger. With a Nunchuk
-    /// tilting needs TILT, and shaking takes the place of the trigger.
-    fn accel(&self, pad: &Pad, shake: Option<usize>) -> [u16; 3] {
+    /// tilting needs TILT, and the trigger does nothing. `phase` is that of the
+    /// shaking hand.
+    fn accel(&self, pad: &Pad, nunchuk: bool, phase: usize) -> [u16; 3] {
         let cal = self.calibration();
-        let tilt = |axis: usize| (pad.c_stick[axis] as i32 - 128) * 2;
-        let g = match shake {
-            None => [tilt(0), tilt(1), 256 + pad.triggers[1] as i32],
-            Some(phase) => {
-                let shake = SHAKE[phase / 2 % SHAKE.len()];
-                let [x, y] = if pad.buttons & buttons::TILT != 0 {
-                    [tilt(0), tilt(1)]
-                } else {
-                    [0; 2]
-                };
-                [x + shake, y, 256 + shake]
-            }
+        let tilt = |axis: usize| {
+            let free = !nunchuk || pad.buttons & buttons::TILT != 0;
+            i32::from(free) * (pad.c_stick[axis] as i32 - 128) * 2
         };
+        let push = i32::from(!nunchuk) * pad.triggers[1] as i32;
+        let shake = SHAKE[phase / 2 % SHAKE.len()];
+        let g = [tilt(0) + shake, tilt(1), 256 + push + shake];
         let mut out = [0u16; 3];
         for (axis, slot) in out.iter_mut().enumerate() {
             let value = cal.zero[axis] + ((g[axis] * cal.span[axis]) >> 8);
@@ -250,7 +246,7 @@ impl Remote {
         out
     }
     /// Subpixel positions of the two tracked sensor-bar dots, or `None` while
-    /// the IR camera is not taking data.
+    /// the IR camera is not taking data or looks past both of them.
     fn ir(&self, aim: [i32; 2]) -> Option<[(u16, u16); 2]> {
         if !(self.ir_enable
             && self.ir_enable2
@@ -259,18 +255,22 @@ impl Remote {
         {
             return None;
         }
-        let (x, y) = (aim[0].clamp(0, 1023), aim[1].clamp(0, 767));
         let half = BAR_SPAN / 2;
+        if !(-half..1024 + half).contains(&aim[0]) {
+            return None;
+        }
+        let (x, y) = (aim[0].clamp(0, 1023), aim[1].clamp(0, 767));
         Some([
             ((x - half).clamp(0, 1023) as u16, y as u16),
             ((x + half).clamp(0, 1023) as u16, y as u16),
         ])
     }
     fn sample(&mut self, Input { pad, aim, .. }: Input) -> Sample {
-        let shake = self.extension().update(&pad);
+        let phase = self.extension().update(&pad);
+        let nunchuk = self.extension().connected();
         Sample {
-            buttons: core_buttons(&pad, shake.is_some()),
-            accel: self.accel(&pad, shake),
+            buttons: core_buttons(&pad, nunchuk),
+            accel: self.accel(&pad, nunchuk, phase),
             ir: self.ir(aim),
             extension: self.extension().stream(),
         }
@@ -912,24 +912,29 @@ mod tests {
     #[test]
     fn accelerometer_uses_the_eeprom_calibration() {
         let r = Remote::default();
-        assert_eq!(r.accel(&Pad::default(), None), [521, 521, 632]);
+        assert_eq!(r.accel(&Pad::default(), false, 0), [521, 521, 632]);
         // +-1 g on X from the C stick: the 1 g span is 106 counts.
         let tilt = Pad {
             c_stick: [255, 128],
             ..Pad::default()
         };
-        assert_eq!(r.accel(&tilt, None), [626, 521, 632]);
+        assert_eq!(r.accel(&tilt, false, 0), [626, 521, 632]);
         let tilt = Pad {
             c_stick: [0, 0],
             ..Pad::default()
         };
-        assert_eq!(r.accel(&tilt, None), [415, 416, 632]);
+        assert_eq!(r.accel(&tilt, false, 0), [415, 416, 632]);
         // The R trigger adds up to 1 g on Z.
         let shake = Pad {
             triggers: [0, 255],
             ..Pad::default()
         };
-        assert_eq!(r.accel(&shake, None)[2], 742);
+        assert_eq!(r.accel(&shake, false, 0)[2], 742);
+        assert_eq!(r.accel(&shake, true, 0)[2], 632);
+        // A shaking hand moves the remote with and without a Nunchuk.
+        for nunchuk in [false, true] {
+            assert_eq!(r.accel(&Pad::default(), nunchuk, 4), [823, 521, 948]);
+        }
     }
 
     #[test]
@@ -947,7 +952,7 @@ mod tests {
         let mut block = [0x80u8, 0x80, 0x80, 0x00, 0x90, 0x90, 0x90, 0x00, 0x40, 0];
         block[9] = checksum(&block[..9]);
         assert_eq!(write_memory(&mut r, false, 0x16, &block, true).len(), 1);
-        assert_eq!(r.accel(&Pad::default(), None), [512, 512, 576]);
+        assert_eq!(r.accel(&Pad::default(), false, 0), [512, 512, 576]);
     }
 
     #[test]
@@ -1072,6 +1077,11 @@ mod tests {
                 0x9c, 0x80, 0x55, 0x64, 0x80, 0x65, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff
             ]
         );
+        // One dot stays in view at the edge, none far beside it.
+        for (x, seen) in [(1100, true), (1124, false), (-100, true), (-101, false)] {
+            let dots = r.ir([x, 384]);
+            assert_eq!(dots.is_some(), seen, "{x}");
+        }
         // Turning an enable off empties the slots again.
         r.output(&[0x1a, 0x00]);
         assert!(

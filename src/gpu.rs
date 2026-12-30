@@ -15,7 +15,7 @@ pub struct Frame {
     epoch: u64,
 }
 pub struct Worker {
-    pub raster: Receiver<crate::raster::Engine>,
+    pub raster: Receiver<crate::raster::Renderer>,
     tx: Option<SyncSender<Job>>,
     thread: Option<std::thread::JoinHandle<()>>,
     pending: Option<Job>,
@@ -47,7 +47,11 @@ impl Worker {
                     return;
                 }
             };
-            let _ = send.send(crate::raster::Engine::create(&gpu.device, &gpu.queue, wii));
+            let _ = send.send(crate::raster::Renderer::create(
+                &gpu.device,
+                &gpu.queue,
+                wii,
+            ));
             for job in jobs {
                 if results.send(gpu.draw(job)).is_err() {
                     break;
@@ -361,6 +365,12 @@ impl Output {
     }
 }
 // Keep concurrent native driver initialization out of adapter tests.
+/// A device for tests that hold `ADAPTER_TEST`.
+#[cfg(test)]
+pub(crate) fn device() -> (Device, Queue) {
+    let gpu = pollster::block_on(Output::open()).unwrap();
+    (gpu.device, gpu.queue)
+}
 #[cfg(test)]
 pub(crate) static ADAPTER_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
 #[test]
@@ -666,4 +676,47 @@ fn direct_texture_matches_filtered_preview_after_resize() {
     }
     machine.set_renderer_gpu(false);
     assert!(machine.gpu_texture().is_none());
+}
+
+#[test]
+#[ignore = "requires a GPU"]
+fn enlarged_picture_reads_the_format_of_its_copy() {
+    let _guard = ADAPTER_TEST.lock().unwrap();
+    let mut gpu = pollster::block_on(Output::open()).unwrap();
+    let (w, h, k) = (32usize, 16, 2usize);
+    let (width, rows) = (640 * k, 528 * k);
+    let stored: Vec<u32> = (0..width * rows)
+        .map(|i| (i as u32).wrapping_mul(0x9e3779b1))
+        .collect();
+    let buffer = gpu.device.create_buffer(&BufferDescriptor {
+        label: None,
+        size: stored.len() as u64 * 4,
+        usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    gpu.queue
+        .write_buffer(&buffer, 0, bytemuck::cast_slice(&stored));
+    let buffer = std::sync::Arc::new(buffer);
+    for view in [0, 64, 128] {
+        let frame = gpu
+            .draw(Job {
+                epoch: 0,
+                enhanced: Some(crate::raster::Image {
+                    buffer: buffer.clone(),
+                    capture: Default::default(),
+                    rect: [0, 0, 256, view],
+                }),
+                pairs: vec![0; w * h / 2],
+                params: [w as u32, h as u32, k as u32, 0],
+            })
+            .unwrap();
+        for (i, &p) in frame.pixels.iter().enumerate() {
+            let c = stored[i / (w * k) * width + i % (w * k)];
+            assert_eq!(
+                p,
+                crate::material::efb_view(c, view) & 0xffffff,
+                "{view} {i}"
+            );
+        }
+    }
 }

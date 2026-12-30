@@ -10,7 +10,66 @@ use super::trace::*;
 use super::{pool, reason};
 use crate::Cpu;
 use crate::cpu::{Native, RESERVED, mask};
+use crate::{RAM, space};
+use std::collections::HashMap;
 use std::mem::offset_of;
+
+/// The processor that a trace is made for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    /// Wii U.
+    Espresso,
+    /// GameCube, or Wii with a second bank of this size.
+    Gekko(u32),
+}
+/// First address of the write-gather pipe.
+pub const GATHER: u32 = 0xcc00_8000;
+impl Kind {
+    /// The number of an instruction in the tables.
+    pub fn slot(self, pc: u32) -> Option<usize> {
+        let at = match self {
+            Kind::Espresso => pc,
+            Kind::Gekko(second) => {
+                // The banks as programs usually see them, then the first one with its
+                // physical addresses, as exception handlers do, and without the cache.
+                const SIZE: u32 = RAM as u32;
+                let bare = pc.wrapping_sub(0xc000_0000);
+                match (pc ^ 0x8000_0000, pc.wrapping_sub(0x9000_0000)) {
+                    (at, _) if at < SIZE => at,
+                    (_, at) if at < second => at + SIZE,
+                    _ if pc < SIZE => pc + SIZE + second,
+                    _ if bare < SIZE => bare + 2 * SIZE + second,
+                    _ => return None,
+                }
+            }
+        };
+        Some(at as usize / 4)
+    }
+    /// How many numbers there are.
+    pub fn slots(self) -> usize {
+        match self {
+            Kind::Espresso => 0,
+            Kind::Gekko(second) => (3 * RAM + second as usize) / 4,
+        }
+    }
+}
+/// Bits of `Native::unit`: floating-point unit, paired singles with quantized
+/// transfers, locked cache.
+pub mod unit {
+    pub const FLOAT: u8 = 1;
+    pub const PAIR: u8 = 2;
+    pub const LOCKED: u8 = 4;
+}
+/// What was learned about an access while it ran.
+pub mod hint {
+    /// It stores to the write-gather pipe.
+    pub const PIPE: u8 = 1;
+    /// Its surroundings are not accessible.
+    pub const NARROW: u8 = 2;
+    /// It stores to a page with code, but not near the code.
+    pub const LINE: u8 = 4;
+}
+pub type Hints = HashMap<u32, (u8, u32)>;
 
 /// RBP points into the CPU so that the general registers have short displacements.
 pub const BIAS: usize = 128;
@@ -57,6 +116,11 @@ enum Way {
     Low,
     /// A quantization register has changed since the translation.
     Stale(u32),
+    /// Something has to be looked at before this instruction.
+    Event(u32),
+    /// A burst of the write-gather pipe is complete. The code goes back to this place
+    /// unless there is an event before the next instruction.
+    Burst(u32, usize),
 }
 /// Second check of an address that is not in the main area, with the table of blocks. It
 /// goes back to the trace if the access is possible.
@@ -73,6 +137,7 @@ enum Place {
     Near(u8, i32),
     /// RAX, which is kept. RCX is free.
     Sum,
+    Fixed(u32),
 }
 struct Stub {
     at: [usize; 2],
@@ -141,6 +206,11 @@ pub struct Emit<'a> {
     pub quantize: bool,
     /// The main area has all of its memory, so two comparisons are enough for it.
     pub whole: bool,
+    kind: Kind,
+    pub hints: Option<&'a Hints>,
+    /// Quantization registers or units change in the trace.
+    unsteady: bool,
+    first_gqr: [u32; 8],
     trace: &'a Trace,
     st: State,
     uses: Vec<Uses>,
@@ -172,7 +242,13 @@ const SUB: u8 = 0x5c;
 const DIV: u8 = 0x5e;
 
 impl<'a> Emit<'a> {
-    pub fn new(asm: &'a mut Asm, table: &'a [u32], trace: &'a Trace, gqr: [u32; 8]) -> Self {
+    pub fn new(
+        asm: &'a mut Asm,
+        table: &'a [u32],
+        trace: &'a Trace,
+        gqr: [u32; 8],
+        kind: Kind,
+    ) -> Self {
         let uses: Vec<Uses> = trace.ins.iter().map(|i| uses(i.w)).collect();
         Self {
             asm,
@@ -180,6 +256,10 @@ impl<'a> Emit<'a> {
             gqr,
             quantize: true,
             whole: true,
+            kind,
+            hints: None,
+            unsteady: false,
+            first_gqr: gqr,
             trace,
             st: State::new(),
             next: Next::of(&uses),
@@ -913,6 +993,11 @@ impl<'a> Emit<'a> {
     /// whether it writes there.
     fn hull(&self, root: u32, lo: i32, hi: i32, write: bool) -> (i32, i32, bool) {
         let (mut lo, mut hi, mut write) = (lo, hi, write);
+        let longest = if self.kind == Kind::Espresso {
+            0x8000
+        } else {
+            space::PAGE as i32
+        };
         let mut held: [Option<i32>; 32] =
             std::array::from_fn(|g| (self.st.sym[g].0 == root).then_some(self.st.sym[g].1));
         for (ins, uses) in self.trace.ins[self.i..].iter().zip(&self.uses[self.i..]) {
@@ -938,7 +1023,7 @@ impl<'a> Emit<'a> {
             if let (Some(from), Some((disp, size))) = (from, access) {
                 let at = from + disp;
                 let (l, h) = (lo.min(at), hi.max(at + size));
-                if h - l <= 0x8000 {
+                if h - l <= longest {
                     (lo, hi) = (l, h);
                     write |= matches!(op, 36..=39 | 44 | 45 | 47 | 52..=55 | 60 | 61);
                 }
@@ -970,6 +1055,10 @@ impl<'a> Emit<'a> {
         let at = off + disp;
         let old = self.st.range(root);
         if !old.is_some_and(|(lo, hi, w)| lo <= at && at + size <= hi && w >= write) {
+            if self.kind != Kind::Espresso {
+                self.pages(h, off, root, (at, at + size, write), old);
+                return Mem::indexed(RBX, h, disp);
+            }
             let (mut lo, mut hi, mut write) = self.hull(root, at, at + size, write);
             if let Some((l, h, w)) = old
                 && hi.max(h) - lo.min(l) <= 0x20000
@@ -989,8 +1078,180 @@ impl<'a> Emit<'a> {
         }
         Mem::indexed(RBX, h, disp)
     }
+    fn hint(&self) -> u8 {
+        let pc = self.trace.ins[self.i].pc;
+        self.hints.and_then(|h| h.get(&pc)).map_or(0, |h| h.0)
+    }
+    /// GameCube and Wii: checks the pages around an access with a base in `h`.
+    fn pages(
+        &mut self,
+        h: u8,
+        off: i32,
+        root: u32,
+        (lo, hi, write): (i32, i32, bool),
+        old: Option<(i32, i32, bool)>,
+    ) {
+        if write && self.hint() & hint::LINE != 0 {
+            self.lines(Place::Near(h, lo.wrapping_sub(off)), hi - lo);
+            return;
+        }
+        let (mut lo, mut hi, mut write) = (lo, hi, write);
+        if self.hint() & hint::NARROW == 0 {
+            (lo, hi, write) = self.hull(root, lo, hi, write);
+            if let Some((l, h, w)) = old
+                && hi.max(h) - lo.min(l) <= space::PAGE as i32
+            {
+                (lo, hi, write) = (lo.min(l), hi.max(h), write | w);
+            }
+        }
+        self.asm.lea(RAX, Mem::at(h, lo.wrapping_sub(off)));
+        self.asm.shr(RAX, space::SHIFT as u8);
+        self.asm.test8(
+            Mem::indexed(RBX, RAX, -space::TABLE),
+            if write { space::WRITE } else { space::READ },
+        );
+        let out = self.asm.jcc(cc::E);
+        self.second(out, Place::Near(h, lo.wrapping_sub(off)), hi - lo, write);
+        self.st.check(root, lo, hi, write);
+    }
+    /// GameCube and Wii: checks the lines of a store to a page that has code elsewhere.
+    fn lines(&mut self, from: Place, len: i32) {
+        let mut out = [0; 2];
+        for (out, at) in out.iter_mut().zip([0, len - 1]) {
+            Self::probe(self.asm, from, at, (space::LINE, -space::LINES, 1));
+            *out = self.asm.jcc(cc::E);
+        }
+        let pc = self.trace.ins[self.i].pc;
+        self.leave(out, Way::Step(pc), self.i as u32);
+        self.stubs.last_mut().unwrap().again = Some(Again {
+            from,
+            len,
+            write: true,
+            back: self.asm.pos,
+        });
+    }
+    /// The same for an address that is known.
+    fn page(&mut self, a: usize, at: u32, disp: i32, size: i32, write: bool) -> Mem {
+        let Kind::Gekko(second) = self.kind else {
+            unreachable!("only for the GameCube and Wii")
+        };
+        let end = at.wrapping_add(size as u32 - 1);
+        if !Self::there(at, second) || !Self::there(end, second) {
+            let out = self.asm.jmp();
+            self.fail(out);
+            return Mem::at(RBX, 0);
+        }
+        let covered = self
+            .st
+            .range(0)
+            .is_some_and(|(lo, hi, w)| lo <= at as i32 && at as i32 + size <= hi && w >= write);
+        if !covered && write && self.hint() & hint::LINE != 0 {
+            self.lines(Place::Fixed(at), size);
+        } else if !covered {
+            let bit = if write { space::WRITE1 } else { space::READ1 };
+            let pages = [at, end].map(|p| (p >> space::SHIFT) as i32);
+            let mut out = [0; 2];
+            for i in 0..1 + usize::from(pages[0] != pages[1]) {
+                self.asm.test8(Mem::at(RBX, pages[i] - space::TABLE), bit);
+                out[i] = self.asm.jcc(cc::E);
+            }
+            let pc = self.trace.ins[self.i].pc;
+            self.leave(out, Way::Step(pc), self.i as u32);
+            if pages[0] == pages[1] {
+                let first = pages[0] << space::SHIFT;
+                let write = write || self.st.range(0).is_some_and(|(lo, _, w)| lo == first && w);
+                self.st
+                    .check(0, first, first.wrapping_add(space::PAGE as i32), write);
+            }
+        }
+        if at < 0x8000_0000 {
+            return Mem::at(RBX, at as i32);
+        }
+        // The distance from the base would have the wrong sign.
+        let h = self.get(a);
+        Mem::indexed(RBX, h, disp)
+    }
+    /// GameCube and Wii: a known address that is no memory.
+    fn device(&self, a: usize, disp: i32) -> bool {
+        let Kind::Gekko(second) = self.kind else {
+            return false;
+        };
+        let base = if a == 0 { Some(0) } else { self.known(a) };
+        base.is_some_and(|v| !Self::there(v.wrapping_add_signed(disp), second))
+    }
+    fn there(at: u32, second: u32) -> bool {
+        let p = at & 0x3fff_ffff;
+        at >> 30 != 1 && (p < RAM as u32 || p.wrapping_sub(0x1000_0000) < second)
+            || at >> 14 == 0xe000_0000 >> 14
+    }
+    /// The place in the write-gather buffer if this store goes there. The end of the
+    /// buffer is in RAX.
+    fn pipe(&mut self, a: usize, disp: i32) -> Option<Mem> {
+        if self.kind == Kind::Espresso {
+            return None;
+        }
+        if let Some(v) = if a == 0 { Some(0) } else { self.known(a) } {
+            if v.wrapping_add_signed(disp) & !31 != GATHER {
+                return None;
+            }
+        } else {
+            let (root, off) = self.st.sym[a];
+            let at = off.wrapping_add(disp);
+            let same = self
+                .st
+                .pipe
+                .is_some_and(|(r, o)| r == root && (0..32).contains(&at.wrapping_sub(o)));
+            if !same {
+                if self.hint() & hint::PIPE == 0 {
+                    return None;
+                }
+                let h = self.get(a);
+                self.asm.lea(RAX, Mem::at(h, disp));
+                self.asm.alui(Alu::Cmp, RAX, GATHER as i32);
+                let out = self.asm.jcc(cc::NE);
+                self.fail(out);
+                self.st.pipe = Some((root, at));
+            }
+        }
+        self.asm.mov(RAX, Mem::at(RBX, -space::PIPE));
+        let bytes = offset_of!(space::Pipe, bytes) as i32;
+        const { assert!(offset_of!(space::Pipe, len) == 0) };
+        Some(Mem::indexed(RBX, RAX, bytes - space::PIPE))
+    }
+    /// After a store to the write-gather buffer.
+    fn piped(&mut self, size: i32) {
+        self.asm.alui(Alu::Add, RAX, size);
+        self.asm.store(Mem::at(RBX, -space::PIPE), RAX);
+        self.asm.alui(Alu::Cmp, RAX, 32);
+        let at = self.asm.jcc(cc::AE);
+        let back = self.asm.pos;
+        let next = self.trace.ins[self.i].pc.wrapping_add(4);
+        self.leave([at, 0], Way::Burst(next, back), self.i as u32 + 1);
+    }
+    /// Leaves the instruction to the interpreter if a unit is not enabled.
+    fn units(&mut self, bits: u8) {
+        let need = bits & !self.st.unit;
+        if self.kind == Kind::Espresso || need == 0 {
+            return;
+        }
+        let place = native(offset_of!(Native, unit));
+        let out = if need.is_power_of_two() {
+            self.asm.test8(place, need);
+            self.asm.jcc(cc::E)
+        } else {
+            self.asm.movzx8(RAX, place);
+            self.asm.not(RAX);
+            self.asm.testi(RAX, u32::from(need));
+            self.asm.jcc(cc::NE)
+        };
+        self.fail(out);
+        self.st.unit |= need;
+    }
     /// The operand for the address `at`, which is register `a` plus `disp`.
     fn fixed(&mut self, a: usize, at: u32, disp: i32, size: i32, write: bool) -> Mem {
+        if self.kind != Kind::Espresso {
+            return self.page(a, at, disp, size, write);
+        }
         let main = at >= FIRST as u32 && at as usize + size as usize <= LIMIT;
         if self.whole && main {
             return Mem::at(RBX, at as i32);
@@ -1018,8 +1279,28 @@ impl<'a> Emit<'a> {
     fn bit(write: bool) -> u8 {
         if write { WRITE } else { READ }
     }
+    /// Tests the entry of a table for an address: shift, start and bit.
+    fn probe(asm: &mut Asm, from: Place, at: i32, (shift, table, bit): (u32, i32, u8)) {
+        let r = match from {
+            Place::Near(h, off) => {
+                asm.lea(RAX, Mem::at(h, off.wrapping_add(at)));
+                RAX
+            }
+            Place::Sum => {
+                asm.lea(RCX, Mem::at(RAX, at));
+                RCX
+            }
+            Place::Fixed(p) => {
+                let entry = (p.wrapping_add_signed(at) >> shift) as i32;
+                asm.test8(Mem::at(RBX, entry + table), bit);
+                return;
+            }
+        };
+        asm.shr(r, shift as u8);
+        asm.test8(Mem::indexed(RBX, r, table), bit);
+    }
     /// Code of the second check. The jump that it returns is taken without success.
-    fn check_blocks(asm: &mut Asm, again: Again) -> usize {
+    fn check_blocks(asm: &mut Asm, again: Again, kind: Kind) -> usize {
         let Again {
             from,
             len,
@@ -1027,21 +1308,17 @@ impl<'a> Emit<'a> {
             back,
         } = again;
         let mut out = 0;
+        let place = if kind == Kind::Espresso {
+            (SHIFT, 0, Self::bit(write))
+        } else if write {
+            (space::SHIFT, -space::TABLE, space::WRITE1)
+        } else {
+            (space::SHIFT, -space::TABLE, space::READ1)
+        };
         // A range is never longer than a block, so its ends decide. An address that
         // wraps around has an end in the first or last block, which never have a bit.
         for (last, at) in [(false, 0), (true, len - 1)] {
-            let r = match from {
-                Place::Near(h, off) => {
-                    asm.lea(RAX, Mem::at(h, off.wrapping_add(at)));
-                    RAX
-                }
-                Place::Sum => {
-                    asm.lea(RCX, Mem::at(RAX, at));
-                    RCX
-                }
-            };
-            asm.shr(r, SHIFT as u8);
-            asm.test8(Mem::indexed(RBX, r, 0), Self::bit(write));
+            Self::probe(asm, from, at, place);
             if last {
                 let good = asm.jcc(cc::NE);
                 asm.link(good, back);
@@ -1064,7 +1341,19 @@ impl<'a> Emit<'a> {
     }
     /// The operand for the address in RAX.
     fn sum(&mut self, size: i32, write: bool) -> Mem {
-        let out = if self.whole {
+        if write && self.kind != Kind::Espresso && self.hint() & hint::LINE != 0 {
+            self.lines(Place::Sum, size);
+            return Mem::indexed(RBX, RAX, 0);
+        }
+        let out = if self.kind != Kind::Espresso {
+            self.asm.mov(RCX, RAX);
+            self.asm.shr(RCX, space::SHIFT as u8);
+            self.asm.test8(
+                Mem::indexed(RBX, RCX, -space::TABLE),
+                if write { space::WRITE } else { space::READ },
+            );
+            self.asm.jcc(cc::E)
+        } else if self.whole {
             self.asm.lea(RCX, Mem::at(RAX, -FIRST));
             self.asm.alui(Alu::Cmp, RCX, LIMIT as i32 - FIRST - size);
             self.asm.jcc(cc::A)
@@ -1108,7 +1397,8 @@ impl<'a> Emit<'a> {
         }
     }
     fn goto(&mut self, pc: u32) {
-        let entry = self.table.get(pc as usize / 4).copied().unwrap_or(0);
+        let slot = self.kind.slot(pc).and_then(|at| self.table.get(at));
+        let entry = slot.copied().unwrap_or(0);
         if entry != 0 {
             self.asm.jmp_to(entry as usize);
             return;
@@ -1126,9 +1416,17 @@ impl<'a> Emit<'a> {
         self.asm.jmp_to(pool::LEAVE);
     }
     /// Jumps to the address in a guest register whose place is known.
-    fn dispatch(asm: &mut Asm, from: impl Into<Rm>, limit: usize) {
+    fn dispatch(asm: &mut Asm, from: impl Into<Rm>, limit: usize, kind: Kind) {
         asm.mov(RAX, from);
         asm.alui(Alu::And, RAX, -4);
+        if kind != Kind::Espresso {
+            asm.lea(RCX, Mem::at(RAX, i32::MIN));
+            asm.alui(Alu::Cmp, RCX, RAM as i32);
+            let out = asm.jcc(cc::AE);
+            asm.link(out, pool::FAR);
+            Self::enter_slot(asm);
+            return;
+        }
         asm.alui(Alu::Cmp, RAX, limit as i32);
         let out = asm.jcc(cc::AE);
         asm.link(out, pool::START);
@@ -1137,6 +1435,60 @@ impl<'a> Emit<'a> {
         asm.lea64(RDX, Mem::code(0));
         asm.alu64(Alu::Add, RCX, RDX);
         asm.jmpr(RCX);
+    }
+    /// Jumps to the trace whose place in the table is in RCX, and its address in RAX.
+    fn enter_slot(asm: &mut Asm) {
+        asm.mov64(RDX, native(offset_of!(Native, table)));
+        asm.mov(RCX, Mem::indexed(RDX, RCX, 0));
+        asm.lea64(RDX, Mem::code(0));
+        asm.alu64(Alu::Add, RCX, RDX);
+        asm.jmpr(RCX);
+    }
+    /// The fixed code for the GameCube and Wii.
+    pub fn fixed_code(asm: &mut Asm, second: u32) {
+        let end = std::mem::replace(&mut asm.pos, pool::FAR);
+        asm.lea(RCX, Mem::at(RAX, 0x9000_0000u32.wrapping_neg() as i32));
+        asm.alui(Alu::Cmp, RCX, second as i32);
+        let other = asm.jcc8(cc::AE);
+        asm.alui(Alu::Add, RCX, RAM as i32);
+        let good = asm.jmp8();
+        asm.bind8(other);
+        asm.lea(RCX, Mem::at(RAX, RAM as i32 + second as i32));
+        asm.alui(Alu::Cmp, RAX, RAM as i32);
+        let low = asm.jcc8(cc::B);
+        asm.lea(RCX, Mem::at(RAX, 0xc000_0000u32.wrapping_neg() as i32));
+        asm.alui(Alu::Cmp, RCX, RAM as i32);
+        let out = asm.jcc(cc::AE);
+        asm.link(out, pool::START);
+        asm.alui(Alu::Add, RCX, 2 * RAM as i32 + second as i32);
+        asm.bind8(low);
+        asm.bind8(good);
+        Self::enter_slot(asm);
+        assert!(asm.pos <= pool::BURST);
+        asm.pos = pool::BURST;
+        // All registers that the called function may change, and 16 byte alignment.
+        const FRAME: i32 = 14 * 16 + 7 * 8;
+        let kept = [RSI, RDI, RDX, R8, R9, R10, R11];
+        asm.alui64(Alu::Sub, RSP, FRAME);
+        for x in 2..16u8 {
+            asm.v2(0, 0x29, x, Mem::at(RSP, (i32::from(x) - 2) * 16));
+        }
+        for (i, r) in kept.into_iter().enumerate() {
+            asm.store64(Mem::at(RSP, 14 * 16 + 8 * i as i32), r);
+        }
+        asm.mov64(RDI, native(offset_of!(Native, bus)));
+        asm.mov64(RAX, native(offset_of!(Native, burst)));
+        asm.callr(RAX);
+        for x in 2..16u8 {
+            asm.v2(0, 0x28, x, Mem::at(RSP, (i32::from(x) - 2) * 16));
+        }
+        for (i, r) in kept.into_iter().enumerate() {
+            asm.mov64(r, Mem::at(RSP, 14 * 16 + 8 * i as i32));
+        }
+        asm.alui64(Alu::Add, RSP, FRAME);
+        asm.ret();
+        assert!(asm.pos <= pool::END);
+        asm.pos = end;
     }
     fn limit(&self) -> usize {
         self.table.len() * 4
@@ -1148,8 +1500,14 @@ impl<'a> Emit<'a> {
             }
         }
         if let Some(again) = stub.again {
-            let out = Self::check_blocks(self.asm, again);
+            let out = Self::check_blocks(self.asm, again, self.kind);
             self.asm.bind8(out);
+        }
+        if let Way::Burst(_, back) = stub.way {
+            self.asm.call_to(pool::BURST);
+            self.asm.test(RAX, RAX);
+            let good = self.asm.jcc(cc::E);
+            self.asm.link(good, back);
         }
         Self::spill(self.asm, &stub.state);
         let back = total - stub.done;
@@ -1161,11 +1519,18 @@ impl<'a> Emit<'a> {
             Way::Register(g) => {
                 let limit = self.limit();
                 match stub.state.loc[g] {
-                    Loc::Reg(h) => Self::dispatch(self.asm, h, limit),
-                    _ => Self::dispatch(self.asm, gpr(g), limit),
+                    Loc::Reg(h) => Self::dispatch(self.asm, h, limit, self.kind),
+                    _ => Self::dispatch(self.asm, gpr(g), limit, self.kind),
                 }
             }
-            Way::Step(pc) => self.finish_with(pc, reason::STEP),
+            Way::Step(pc) => {
+                if self.kind != Kind::Espresso {
+                    let head = self.trace.ins[0].pc;
+                    self.asm.storei(native(offset_of!(Native, arg)), head);
+                }
+                self.finish_with(pc, reason::STEP)
+            }
+            Way::Event(pc) | Way::Burst(pc, _) => self.finish_with(pc, reason::EVENT),
             Way::Low => self.finish_with(self.trace.ins[0].pc, reason::LOW),
             Way::Stale(pc) => {
                 let head = self.trace.ins[0].pc;
@@ -1274,11 +1639,11 @@ impl<'a> Emit<'a> {
         }
         Self::spill(self.asm, &self.st);
         match known {
-            Some(pc) if (pc as usize) < self.limit() => self.goto(pc),
+            Some(pc) if self.kind.slot(pc).is_some_and(|at| at < self.table.len()) => self.goto(pc),
             Some(pc) => self.finish_with(pc, reason::STEP),
             None => {
                 let limit = self.limit();
-                Self::dispatch(self.asm, from, limit)
+                Self::dispatch(self.asm, from, limit, self.kind)
             }
         }
     }
@@ -1290,6 +1655,7 @@ impl<'a> Emit<'a> {
     fn repeat(&mut self, entry: usize) {
         let start = (self.asm.pos, self.stubs.len(), self.counts.len());
         let first = self.st.clone();
+        let gqr = self.first_gqr;
         let mut spill = Spill::default();
         for _ in 0..4 {
             for f in 0..9 {
@@ -1319,6 +1685,10 @@ impl<'a> Emit<'a> {
                 }
             }
             self.st.clean = 0;
+            if self.unsteady {
+                (self.st.gqr, self.st.unit) = (0, 0);
+                self.gqr = gqr;
+            }
             let top = self.st.clone();
             let label = self.asm.pos;
             self.cf.0 = 0;
@@ -1533,6 +1903,16 @@ impl<'a> Emit<'a> {
         let b = (w >> 11 & 31) as usize;
         let imm = w as i16 as i32;
         let bf = (w >> 23 & 7) as usize;
+        if self.kind != Kind::Espresso {
+            let mut need = 0;
+            if Cpu::uses_fpu(w) {
+                need |= unit::FLOAT
+            }
+            if Cpu::required_hid2(w) & (crate::cpu::PSE | crate::cpu::LSQE) != 0 {
+                need |= unit::PAIR
+            }
+            self.units(need);
+        }
         match op {
             7 => {
                 let h = self.get(a);
@@ -1702,6 +2082,17 @@ impl<'a> Emit<'a> {
                     34 | 38 => 1,
                     _ => 2,
                 };
+                if store
+                    && !update
+                    && let Some(m) = self.pipe(a, imm)
+                {
+                    self.integer(kind, d, m);
+                    self.piped(size);
+                    return true;
+                }
+                if self.device(a, imm) {
+                    return false;
+                }
                 let m = self.address(a, imm, size, store);
                 self.integer(kind, d, m);
                 if update {
@@ -1738,6 +2129,17 @@ impl<'a> Emit<'a> {
                     return false;
                 }
                 let size = if op & 2 != 0 { 8 } else { 4 };
+                if op >= 52
+                    && !update
+                    && let Some(m) = self.pipe(a, imm)
+                {
+                    self.float_transfer(op, d, m);
+                    self.piped(size);
+                    return true;
+                }
+                if self.device(a, imm) {
+                    return false;
+                }
                 let m = self.address(a, imm, size, op >= 52);
                 self.float_transfer(op & !1, d, m);
                 if update {
@@ -1755,6 +2157,13 @@ impl<'a> Emit<'a> {
                     return false;
                 }
                 let size = self.packed_size(g, one, op < 60);
+                if op == 60
+                    && let Some(m) = self.pipe(a, disp)
+                {
+                    self.quantized(false, d, g, one, m);
+                    self.piped(size);
+                    return true;
+                }
                 let m = self.address(a, disp, size, op >= 60);
                 self.quantized(op < 60, d, g, one, m);
                 if update {
@@ -1778,10 +2187,29 @@ impl<'a> Emit<'a> {
                     self.update_indexed(a);
                 }
             }
+            4 if w >> 1 & 1023 == 1014 && self.kind != Kind::Espresso => {
+                self.units(unit::LOCKED);
+                self.zero(a, b);
+            }
             4 | 59 | 63 => return self.float(w),
             _ => return false,
         }
         true
+    }
+    /// Clears a block of 32 bytes.
+    fn zero(&mut self, a: usize, b: usize) {
+        self.pure = false;
+        let hb = self.get(b);
+        if a == 0 {
+            self.asm.mov(RAX, hb);
+        } else {
+            let ha = self.get(a);
+            self.asm.lea(RAX, Mem::indexed(ha, hb, 0));
+        }
+        self.asm.alui(Alu::And, RAX, -32);
+        let m = self.sum(32, true);
+        self.asm.v3(0, 0x57, 0, 0, 0);
+        self.asm.vex(0, 1, false, true, 0x11, 0, 0, m.into(), 0);
     }
     /// n = s & m
     fn mask(&mut self, n: u8, s: u8, m: u32) {
@@ -2261,22 +2689,54 @@ impl<'a> Emit<'a> {
                     self.asm.store8(carry(), RAX);
                     self.cset |= 1 << 9;
                 }
+                // Exception state, scratch and quantization registers.
+                26 | 27 | 272..=275 | 912..=919 if self.kind != Kind::Espresso || i >= 912 => {
+                    self.pure = false;
+                    let h = self.get(d);
+                    self.asm.mov64(RAX, native(offset_of!(Native, spr)));
+                    self.asm.store(Mem::at(RAX, i as i32 * 4), h);
+                    if i >= 912 {
+                        self.unsteady = true;
+                        let g = i - 912;
+                        self.st.gqr &= !(1 << g);
+                        if let Some(v) = self.known(d) {
+                            self.gqr[g] = v;
+                            self.st.gqr |= 1 << g;
+                        }
+                    }
+                }
                 _ => return false,
             },
             54 | 86 | 246 | 278 | 306 | 370 | 470 | 566 | 598 | 854 | 982 => {}
-            1014 => {
+            1014 => self.zero(a, b),
+            83 if self.kind != Kind::Espresso => {
                 self.pure = false;
-                let hb = self.get(b);
-                if a == 0 {
-                    self.asm.mov(RAX, hb);
-                } else {
-                    let ha = self.get(a);
-                    self.asm.lea(RAX, Mem::indexed(ha, hb, 0));
-                }
-                self.asm.alui(Alu::And, RAX, -32);
-                let m = self.sum(32, true);
-                self.asm.v3(0, 0x57, 0, 0, 0);
-                self.asm.vex(0, 1, false, true, 0x11, 0, 0, m.into(), 0);
+                let n = self.def(d, true);
+                self.asm.mov(n, cpu(offset_of!(Cpu, msr)));
+                self.put(d, n, None);
+            }
+            146 if self.kind != Kind::Espresso => {
+                self.pure = false;
+                self.unsteady = true;
+                let h = self.get(d);
+                self.asm.store(cpu(offset_of!(Cpu, msr)), h);
+                self.asm.mov(RAX, h);
+                self.asm.shr(RAX, 13);
+                self.asm.alui(Alu::And, RAX, i32::from(unit::FLOAT));
+                let place = native(offset_of!(Native, unit));
+                self.asm.alui8(Alu::And, place, !unit::FLOAT);
+                self.asm.movzx8(RCX, place);
+                self.asm.alu(Alu::Or, RAX, RCX);
+                self.asm.store8(place, RAX);
+                self.st.unit &= !unit::FLOAT;
+                // Enabled interrupts and something that waits for them.
+                self.asm.mov(RAX, h);
+                self.asm.shr(RAX, 8);
+                self.asm.movzx8(RCX, native(offset_of!(Native, event)));
+                self.asm.alu(Alu::And, RAX, RCX);
+                let at = self.asm.jcc(cc::NE);
+                let next = self.trace.ins[self.i].pc.wrapping_add(4);
+                self.leave([at, 0], Way::Event(next), self.i as u32 + 1);
             }
             597 | 725 => {
                 // Strings with an immediate length, the first byte on the left.
@@ -2686,10 +3146,15 @@ impl<'a> Emit<'a> {
         let at = self.asm.alui64_long(Alu::Add, RAX, 0);
         self.counts.push((at, self.i as i32, -1));
         const { assert!(TICK == 20) };
-        // Division by 20.
-        self.asm.movi64(RCX, 0xcccc_cccc_cccc_cccd);
+        // Division by 20 or 12.
+        let (factor, shift) = if self.kind == Kind::Espresso {
+            (0xcccc_cccc_cccc_cccd, 4)
+        } else {
+            (0xaaaa_aaaa_aaaa_aaab, 3)
+        };
+        self.asm.movi64(RCX, factor);
         self.asm.mul64(RCX);
-        self.asm.shr64(RDX, 4);
+        self.asm.shr64(RDX, shift);
         self.asm.alu64(Alu::Add, RDX, cpu(offset_of!(Cpu, tb_base)));
         if upper {
             self.asm.shr64(RDX, 32);

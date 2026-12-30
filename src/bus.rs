@@ -1,15 +1,18 @@
+use crate::space::{Pipe, Ram, Space};
 use crate::{Pad, RAM, gx::Gx};
 use serde::{Deserialize, Serialize};
-use std::io::{Read, Seek, SeekFrom};
+
+/// So many words on the drive does not search.
+const NEAR: u32 = 1 << 20;
 
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Bus {
-    pub ram: Vec<u8>,
+    pub ram: Ram,
     pub aram: std::sync::Arc<Vec<u8>>,
-    pub locked: Vec<u8>,
+    pub locked: Ram,
     pub io: Vec<u8>,
     #[serde(skip)]
-    pub disc: Option<std::fs::File>,
+    pub disc: Option<crate::reader::Reader<std::fs::File>>,
     #[serde(skip)]
     pub wii_disc: Option<crate::wii::Partition>,
     #[serde(skip)]
@@ -49,6 +52,7 @@ pub(crate) struct Bus {
     pub gx: Gx,
     pub irq: bool,
     pub reads: u64,
+    /// Place of the last read on the disc in words.
     pub last_read: u32,
     pub audio: Vec<i16>,
     ai_phase: u64,
@@ -61,9 +65,29 @@ pub(crate) struct Bus {
     dma_phase: u32,
     pub last_io: u32,
     pub transfers: u64,
+    /// The banks as native code sees them, once it has run.
+    #[serde(skip)]
+    pub space: Option<std::sync::Arc<Space>>,
+    /// Never holds anything between two runs.
+    #[serde(skip)]
+    pipe: Pipe,
+    /// Memory that the sound output will read until the next deadline.
+    #[serde(skip)]
+    #[cfg_attr(
+        not(all(feature = "dynarec", target_arch = "x86_64")),
+        allow(dead_code)
+    )]
+    sounding: [Option<(usize, usize)>; 2],
+    /// Tokens, and ends of the drawing as none, that the pixel engine reports at these
+    /// cycles.
+    #[serde(skip)]
+    pub(crate) signals: std::collections::VecDeque<(u64, Option<u16>)>,
+    /// When it did so for the last time.
+    #[serde(skip)]
+    signalled: u64,
 }
 /// Opt-in mailbox trace for black-box DSP protocol checks (GCX_TRACE_MAIL).
-fn trace_mail() -> bool {
+pub(crate) fn trace_mail() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("GCX_TRACE_MAIL").is_some())
 }
@@ -114,9 +138,9 @@ fn set(s: &mut [u8], n: usize, v: u32) {
 impl Bus {
     pub fn new() -> Self {
         let mut b = Self {
-            ram: vec![0; RAM],
+            ram: Ram::new(RAM),
             aram: std::sync::Arc::new(vec![0; 1 << 24]),
-            locked: vec![0; 16384],
+            locked: Ram::new(16384),
             io: vec![0; 65536],
             disc: None,
             wii_disc: None,
@@ -150,6 +174,11 @@ impl Bus {
             dma_phase: 0,
             last_io: 0,
             transfers: 0,
+            space: None,
+            pipe: Pipe::default(),
+            sounding: [None; 2],
+            signals: Default::default(),
+            signalled: 0,
         };
         b.set16(0x5016, 1);
         b.set16(0, 12);
@@ -161,6 +190,7 @@ impl Bus {
         b
     }
     pub fn put(&mut self, p: usize, v: u32) {
+        self.touch(p, 4);
         set(&mut self.ram[p..], 4, v)
     }
     pub fn reg(&self, p: usize) -> u32 {
@@ -186,12 +216,52 @@ impl Bus {
         let alias = p & !0x800000;
         (0xd006000..0xd007000).contains(&alias) && alias + n <= 0xd007000
     }
+    /// Moves the banks to where native code finds them. False without a place for them.
+    #[cfg(all(feature = "dynarec", target_arch = "x86_64"))]
+    pub fn join(&mut self) -> bool {
+        self.drain();
+        let second = self.wii.as_mut().map(|w| &mut w.mem2);
+        self.space = crate::space::join(&mut self.ram, second, &mut self.locked);
+        self.align_pipe();
+        self.space.is_some()
+    }
+    /// Where the boot ROM goes when a disc is loaded, once the apploader has told.
+    pub fn close_function(&self) -> Option<u32> {
+        let at = (self.apploader_close? & 0x01ff_ffff) as usize;
+        let bytes = self.ram.get(at..at + 4)?;
+        Some(get(bytes, 4)).filter(|&pc| pc != 0)
+    }
+    /// Something other than native code is about to write these bytes.
+    #[inline]
+    pub fn touch(&mut self, at: usize, len: usize) {
+        if let Some(space) = &self.space
+            && space.touch(at, len)
+        {
+            self.catch_up()
+        }
+    }
+    /// These bytes are about to be read. The graphics unit may have newer ones.
+    #[inline]
+    pub fn expect(&mut self, at: usize, len: usize) {
+        if let Some(space) = &self.space
+            && space.ahead(at, len)
+        {
+            self.fetch(at, len)
+        }
+    }
+    #[cold]
+    fn fetch(&mut self, at: usize, len: usize) {
+        let mut banks = crate::wii::banks(&mut self.ram, &mut self.wii);
+        self.gx.fetch(at..at + len, &mut banks)
+    }
     pub fn zero(&mut self, addr: u32) {
         let p = (addr & 0x3fffffe0) as usize;
         if p < RAM && addr >> 30 != 1 {
+            self.touch(p, 32);
             self.ram[p..p + 32].fill(0)
         } else if let Some(q) = self.mem2_offset(addr, 1) {
             let at = q & !31;
+            self.touch(at + crate::mem::MEM2_BASE, 32);
             self.wii.as_mut().unwrap().mem2[at..at + 32].fill(0)
         } else if addr & 0xffffc000 == 0xe0000000 {
             let q = p & 0x3fe0;
@@ -202,7 +272,11 @@ impl Bus {
     pub fn read(&mut self, addr: u32, n: usize) -> u32 {
         let p = (addr & 0x3fffffff) as usize;
         if p + n <= RAM && addr >> 30 != 1 {
+            self.expect(p, n);
             return get(&self.ram[p..], n);
+        }
+        if let Some(q) = self.mem2_offset(addr, n) {
+            self.expect(q + crate::mem::MEM2_BASE, n);
         }
         if let Some(wii) = &self.wii {
             if let Some(q) = self.mem2_offset(addr, n) {
@@ -224,6 +298,8 @@ impl Bus {
         }
         if self.device_register(p, n) {
             let i = p & 65535;
+            self.drain();
+            self.catch_up();
             self.last_io = i as u32;
             if i < 2 {
                 // The CP status can report an idle graphics unit. All its
@@ -247,7 +323,15 @@ impl Bus {
                     self.interrupts()
                 }
             }
-            let v = get(&self.io[i..], n);
+            // The pointers of the command processor move by whole bursts.
+            let mut whole = u32::MAX;
+            if (0x30..0x3c).contains(&i) {
+                self.cp_pointers();
+                if i % 4 == 0 && n == 2 {
+                    whole = !31
+                }
+            }
+            let v = get(&self.io[i..], n) & whole;
             trace_io(self.cycles, false, i, n, v);
             if trace_mail() && (0x5004..0x5008).contains(&i) {
                 static LAST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
@@ -278,18 +362,34 @@ impl Bus {
     pub fn write(&mut self, addr: u32, n: usize, v: u32) {
         let p = (addr & 0x3fffffff) as usize;
         if p + n <= RAM && addr >> 30 != 1 {
+            if n < 4 {
+                // The other bytes of the word have to be there.
+                self.expect(p, n)
+            }
+            self.touch(p, n);
             set(&mut self.ram[p..], n, v);
             return;
         }
         if let Some(q) = self.mem2_offset(addr, n) {
+            if n < 4 {
+                self.expect(q + crate::mem::MEM2_BASE, n)
+            }
+            self.touch(q + crate::mem::MEM2_BASE, n);
             set(&mut self.wii.as_mut().unwrap().mem2[q..], n, v);
             return;
+        }
+        if p & !31 == 0xc00_8000 && addr >> 30 != 1 {
+            return self.gather(n, v);
+        }
+        if n == 4 && p == 0xd00_0004 && v & 1 != 0 {
+            self.expect_request();
         }
         if n == 4
             && let Some(wii) = &mut self.wii
             && wii.write_reg(p, v, &mut self.ram, self.wii_disc.as_mut())
         {
-            self.deadline = self.deadline.min((self.cycles | 255) + 1);
+            self.start_drive();
+            self.deadline = self.deadline.min(self.next_tick());
             self.interrupts();
             return;
         }
@@ -300,6 +400,32 @@ impl Bus {
         if self.device_register(p, n) {
             trace_io(self.cycles, true, p & 65535, n, v);
             self.mmio(p & 65535, n, v)
+        }
+    }
+    /// The other processor of the Wii is about to read the buffers of a request
+    /// (WiiBrew, "IOS/IPC" and "IPC Request": command, result, file, arguments).
+    fn expect_request(&mut self) {
+        let Some(wii) = &self.wii else { return };
+        let at = wii.message & 0x3fff_ffff;
+        let words: [u32; 8] =
+            std::array::from_fn(|i| self.read(at | 0x8000_0000 | i as u32 * 4, 4));
+        let buffers = match words[0] {
+            4 => vec![[words[3], words[4]]],
+            6 => vec![[words[4], words[5]]],
+            7 => {
+                let count = words[4].saturating_add(words[5]).min(32);
+                let at = |i: u32| words[6].wrapping_add(4 * i) & 0x3fff_ffff | 0x8000_0000;
+                (0..count)
+                    .map(|i| [2 * i, 2 * i + 1].map(|i| self.read(at(i), 4)))
+                    .collect()
+            }
+            _ => Vec::new(),
+        };
+        for [at, len] in buffers {
+            let (at, len) = ((at & 0x3fff_ffff) as usize, len as usize);
+            if len != 0 && self.fifo_valid(at, len) {
+                self.expect(at, len)
+            }
         }
     }
     // PI write-gather may be temporarily redirected to a display list
@@ -321,106 +447,252 @@ impl Bus {
                     .as_ref()
                     .is_some_and(|w| p - crate::mem::MEM2_BASE + n <= w.mem2.len()))
     }
-    // A paired store consists of two writes. Only combine them when both
-    // are in the aperture and no intermediate packet, wrap or breakpoint
-    // can observe the first write. The second address remains the last IO.
     #[inline]
     pub fn write_pair(&mut self, addr: u32, hi: u32, lo: u32) {
-        if (addr & 0x3fffffe0) == 0xc008000 && addr & 31 < 28 {
-            let end = self.reg(0x3010);
-            let cursor = self.reg(0x3014) as usize & self.dma_address_mask();
-            let limit = (end as usize & self.dma_address_mask() & !31) | 31;
-            let control = self.half(2);
-            let linked = control & 16 != 0;
-            if end != 0
-                && cursor + 8 <= limit
-                && self.fifo_valid(cursor, 8)
-                && control & 0x33 != 0x33
-                && (!linked || self.gx.can_accept_payload(8))
-                && !self.gx.finish
-                && self.gx.token.is_none()
-            {
-                let data = ((u64::from(hi) << 32) | u64::from(lo)).to_be_bytes();
-                self.last_io = (addr & 65535) + 4;
-                crate::wii::banks(&mut self.ram, &mut self.wii)[cursor..cursor + 8]
-                    .copy_from_slice(&data);
-                if linked {
-                    self.gx
-                        .payload(data, &mut crate::wii::banks(&mut self.ram, &mut self.wii))
-                }
-                self.set32(0x3014, (cursor + 8) as u32);
-                self.fifo_signals();
-                return;
-            }
-        }
         self.write(addr, 4, hi);
         self.write(addr.wrapping_add(4), 4, lo);
     }
-    // Keep the write-gather aperture on a small path. A linked FIFO still
-    // consumes its command before the next CPU store can affect guest RAM.
-    fn fifo_write(&mut self, i: usize, n: usize, v: u32) {
-        self.last_io = i as u32;
+    #[inline]
+    fn pipe(&mut self) -> &mut Pipe {
+        match &self.space {
+            // SAFETY: only this object and the native code that it runs use it.
+            Some(space) => unsafe { &mut *space.pipe() },
+            None => &mut self.pipe,
+        }
+    }
+    /// The write-gather pipe collects bytes until a burst of 32 is complete.
+    fn gather(&mut self, n: usize, v: u32) {
+        let pipe = self.pipe();
+        let at = pipe.len as usize;
+        set(&mut pipe.bytes[at..], n, v);
+        pipe.len += n as u32;
+        if pipe.len >= 32 {
+            self.burst()
+        }
+    }
+    /// A complete burst goes to the FIFO.
+    pub fn burst(&mut self) {
+        let pipe = self.pipe();
+        let bytes: [u8; 32] = pipe.bytes[..32].try_into().unwrap();
+        let (start, len) = (pipe.start as usize, pipe.len as usize);
+        pipe.bytes.copy_within(32..len, 0);
+        pipe.start = 0;
+        pipe.len = len as u32 - 32;
+        self.fifo(&bytes[start..]);
+    }
+    /// What waits in the pipe takes effect before anything else that a program can
+    /// see, and at the end of a run.
+    #[inline]
+    pub fn drain(&mut self) {
+        let pipe = self.pipe();
+        if pipe.len != pipe.start {
+            let (start, len) = (pipe.start as usize, pipe.len as usize);
+            let bytes: [u8; 32] = pipe.bytes[..32].try_into().unwrap();
+            pipe.start = pipe.len;
+            self.fifo(&bytes[start..len]);
+        }
+    }
+    /// Bursts end where the address in the FIFO is a multiple of 32. The pipe is empty.
+    pub fn align_pipe(&mut self) {
+        let at = if self.reg(0x3010) != 0 {
+            self.reg(0x3014) & 31
+        } else {
+            0
+        };
+        let pipe = self.pipe();
+        (pipe.start, pipe.len) = (at, at);
+    }
+    /// A 32-bit pointer or count of the command processor. The low half comes first.
+    #[inline]
+    fn cp(&self, i: usize) -> u32 {
+        self.reg(i).rotate_left(16)
+    }
+    fn set_cp(&mut self, i: usize, v: u32) {
+        self.set32(i, v.rotate_left(16))
+    }
+    /// Whether the command processor stands at an enabled breakpoint. The hardware
+    /// compares whole bursts. The read pointer is only kept while it does not read, and
+    /// for the last access to its registers.
+    fn at_breakpoint(&self) -> bool {
+        let burst = |at: u32| at & self.dma_address_mask() as u32 & !31;
+        self.half(2) & 2 != 0 && burst(self.cp(0x3c)) == burst(self.cp(0x38))
+    }
+    /// Bytes from `at` to the breakpoint in a FIFO with these first and last bytes.
+    fn to_breakpoint(&self, at: usize, first: usize, last: usize) -> usize {
+        let stop = self.cp(0x3c) as usize & self.dma_address_mask() & !31;
+        if self.half(2) & 2 == 0 {
+            usize::MAX
+        } else if stop >= at {
+            stop - at
+        } else if stop >= first && at <= last {
+            last + 1 - at + stop - first
+        } else {
+            usize::MAX
+        }
+    }
+    /// The command processor has read up to the breakpoint and waits there until the
+    /// program moves it or takes it away. `left` bytes lie behind it.
+    fn hold(&mut self, left: usize) {
+        self.set_cp(0x38, self.cp(0x3c) & self.dma_address_mask() as u32 & !31);
+        self.set_cp(0x30, left as u32);
+        if self.half(2) & 0x20 != 0 {
+            self.io[1] |= 16;
+            self.interrupts()
+        }
+    }
+    /// Brings the pointers of a linked FIFO up to date before a program sees or changes
+    /// a register of the command processor.
+    fn cp_pointers(&mut self) {
+        let control = self.half(2);
+        if control & 16 == 0 || self.reg(0x3010) == 0 {
+            return;
+        }
+        let cursor = self.reg(0x3014) & self.dma_address_mask() as u32;
+        self.set_cp(0x34, cursor);
+        if control & 1 != 0 && !self.at_breakpoint() {
+            self.set_cp(0x38, cursor);
+            self.set_cp(0x30, 0)
+        }
+    }
+    /// The command processor goes on with what the FIFO holds behind its read pointer,
+    /// up to the next breakpoint.
+    fn read_on(&mut self) {
+        let left = self.cp(0x30) as usize;
+        if self.half(2) & 1 == 0 || left == 0 || self.at_breakpoint() {
+            return;
+        }
+        let mask = self.dma_address_mask();
+        let (first, end) = if self.reg(0x24) != 0 {
+            (self.cp(0x20), self.cp(0x24))
+        } else {
+            (self.reg(0x300c), self.reg(0x3010))
+        };
+        let first = first as usize & mask & !31;
+        let last = (end as usize & mask & !31) | 31;
+        let mut at = self.cp(0x38) as usize & mask;
+        let stop = self.to_breakpoint(at, first, last);
+        let mut n = left.min(stop);
+        while n != 0 {
+            // By bursts, as they came, so that none of several tokens gets lost.
+            let run = n.min(32 - at % 32);
+            if !self.fifo_valid(at, run) {
+                break;
+            }
+            let banks = &mut crate::wii::banks(&mut self.ram, &mut self.wii);
+            let mut burst = [0; 32];
+            burst[..run].copy_from_slice(&banks[at..at + run]);
+            self.gx.feed(&burst[..run], banks);
+            self.fifo_signals();
+            n -= run;
+            at = if at + run == last + 1 { first } else { at + run }
+        }
+        if stop <= left {
+            self.hold(left - stop)
+        } else {
+            self.set_cp(0x38, at as u32);
+            self.set_cp(0x30, 0)
+        }
+    }
+    // A linked FIFO consumes its commands at once, up to a breakpoint.
+    fn fifo(&mut self, mut bytes: &[u8]) {
+        self.last_io = 0x8000;
+        let mask = self.dma_address_mask();
         let end = self.reg(0x3010);
-        let mut cursor = self.reg(0x3014) as usize & self.dma_address_mask();
+        let mut cursor = self.reg(0x3014) as usize & mask;
         let fifo = end != 0 && self.fifo_valid(cursor, 1);
         let control = self.half(2);
         let linked = control & 16 != 0;
-        let armed = control & 0x33 == 0x33 && fifo && self.half(0) & 16 == 0;
-        let start = cursor;
-        let limit = (end as usize & self.dma_address_mask() & !31) | 31;
-        if n == 4
-            && fifo
-            && !armed
-            && cursor + 4 <= limit
-            && self.fifo_valid(cursor, 4)
-            && (!linked || self.gx.can_accept_payload(4))
-        {
-            crate::wii::banks(&mut self.ram, &mut self.wii)[cursor..cursor + 4]
-                .copy_from_slice(&v.to_be_bytes());
-            cursor += 4;
-            if linked {
-                self.gx.payload(
-                    v.to_be_bytes(),
-                    &mut crate::wii::banks(&mut self.ram, &mut self.wii),
-                );
-            }
+        let limit = (end as usize & mask & !31) | 31;
+        let first = self.reg(0x300c) as usize & mask & !31;
+        let count = bytes.len();
+        // Commands that are read now. The others stay in the FIFO.
+        let waits = linked && fifo && (control & 1 == 0 || self.at_breakpoint());
+        let stop = if waits {
+            0
+        } else if linked && fifo {
+            self.to_breakpoint(cursor, first, limit)
         } else {
-            for &byte in &v.to_be_bytes()[4 - n..] {
-                if fifo && self.fifo_valid(cursor, 1) {
-                    crate::wii::banks(&mut self.ram, &mut self.wii)[cursor] = byte;
-                    cursor = if cursor >= limit {
-                        self.reg(0x300c) as usize & self.dma_address_mask() & !31
-                    } else {
-                        cursor + 1
-                    };
-                    if !linked {
-                        continue;
-                    }
+            usize::MAX
+        };
+        let mut open = stop;
+        while !bytes.is_empty() {
+            let mut n = bytes.len();
+            let stored = fifo && self.fifo_valid(cursor, 1);
+            if stored {
+                // The pointer only goes back at the last line. Programs that write
+                // vertices this way start anywhere and never get there.
+                if cursor <= limit {
+                    n = n.min(limit + 1 - cursor)
                 }
-                self.gx
-                    .feed(byte, &mut crate::wii::banks(&mut self.ram, &mut self.wii))
+                if !self.fifo_valid(cursor, n) {
+                    n = 1
+                }
             }
+            let (mut now, rest) = bytes.split_at(n);
+            bytes = rest;
+            if stored {
+                self.touch(cursor, n);
+                crate::wii::banks(&mut self.ram, &mut self.wii)[cursor..cursor + n]
+                    .copy_from_slice(now);
+                cursor = if cursor + n == limit + 1 {
+                    first
+                } else {
+                    cursor + n
+                };
+                if !linked {
+                    continue;
+                }
+                now = &now[..n.min(open)];
+                open -= now.len();
+            }
+            self.gx
+                .feed(now, &mut crate::wii::banks(&mut self.ram, &mut self.wii))
         }
         if fifo {
             self.set32(0x3014, cursor as u32)
         }
-        if armed {
-            let target = self.reg(0x3c).rotate_left(16) as usize & self.dma_address_mask();
-            if if start <= cursor {
-                (start..=cursor).contains(&target)
-            } else {
-                (start..=limit).contains(&target)
-                    || ((self.reg(0x300c) as usize & self.dma_address_mask() & !31)..=cursor)
-                        .contains(&target)
-            } {
-                self.io[1] |= 16;
-                self.interrupts()
-            }
+        if waits {
+            self.set_cp(0x30, self.cp(0x30) + count as u32)
+        } else if stop <= count {
+            self.hold(count - stop)
         }
         self.fifo_signals();
     }
     /// Complete queued EFB copies in RAM.
     #[inline]
+    /// Everything that only the GPU has goes to the memory of the CPU. `Gx::resume` has to
+    /// follow if the drawing goes on.
+    pub fn suspend(&mut self) {
+        // What is still on its way starts again.
+        for (_, signal) in std::mem::take(&mut self.signals) {
+            match signal {
+                None => self.gx.finish = true,
+                token => self.gx.token = token,
+            }
+        }
+        let banks = &mut crate::wii::banks(&mut self.ram, &mut self.wii);
+        #[cfg(feature = "host-gpu")]
+        self.gx.suspend(banks);
+        #[cfg(not(feature = "host-gpu"))]
+        let _ = banks;
+    }
+    /// A field is complete.
+    pub fn field(&mut self) {
+        #[cfg(feature = "host-gpu")]
+        if let Some(p) = &mut self.gx.painter {
+            p.field(&mut crate::wii::banks(&mut self.ram, &mut self.wii))
+        }
+    }
+    /// Whether the GPU itself can show this picture.
+    pub fn shows(&mut self, at: usize, width: usize, rows: usize) -> bool {
+        #[cfg(feature = "host-gpu")]
+        if let Some(p) = &mut self.gx.painter {
+            let banks = crate::wii::banks(&mut self.ram, &mut self.wii);
+            return p.shows(at, width, rows, banks.view());
+        }
+        let _ = (at, width, rows);
+        false
+    }
     pub fn settle(&mut self, display: bool) {
         self.gx.settle(
             &mut crate::wii::banks(&mut self.ram, &mut self.wii),
@@ -429,43 +701,74 @@ impl Bus {
     }
     #[inline]
     fn fifo_signals(&mut self) {
-        if !self.gx.finish && self.gx.token.is_none() {
-            return;
+        if self.gx.finish || self.gx.token.is_some() {
+            self.signal()
         }
-        if self.gx.finish {
-            self.io[0x100b] |= 8;
-            self.gx.finish = false
+    }
+    /// The graphics unit has read a token or the end of the drawing. All its stages have
+    /// to be empty before the pixel engine tells the processor, and a program may prepare
+    /// for that until then. Our own choice for this time are 2 microseconds.
+    fn signal(&mut self) {
+        let at = self.cycles + self.clock() / 500_000;
+        // Nobody can follow that many. The newest one counts.
+        self.signals.truncate(64);
+        if std::mem::take(&mut self.gx.finish) {
+            self.signals.push_back((at, None))
         }
-        if let Some(t) = self.gx.token.take() {
-            self.io[0x100b] |= 4;
-            self.set16(0x100e, t as u32)
+        if let Some(token) = self.gx.token.take() {
+            self.signals.push_back((at, Some(token)))
         }
-        self.interrupts();
+        self.deadline = self.deadline.min(self.next_tick());
+    }
+    /// Reports what is due. There is always some drawing between two of them, so the next
+    /// one waits until the program has seen the last one, but no longer than ten times the
+    /// usual delay, as it may only look at the registers.
+    fn report_signals(&mut self) {
+        let enabled = self.io[0x100b] << 2 & 12;
+        let free =
+            self.io[0x100b] & enabled == 0 || self.cycles >= self.signalled + self.clock() / 50_000;
+        if free && let Some((_, signal)) = self.signals.pop_front_if(|s| s.0 <= self.cycles) {
+            self.signalled = self.cycles;
+            if let Some(token) = signal {
+                self.io[0x100b] |= 4;
+                self.set16(0x100e, token.into());
+            } else {
+                self.io[0x100b] |= 8
+            }
+            self.interrupts();
+        }
+        // After a state was loaded.
+        self.fifo_signals()
     }
     fn mmio(&mut self, i: usize, n: usize, v: u32) {
-        if (0x8000..0x8020).contains(&i) {
-            return self.fifo_write(i, n, v);
-        }
+        self.drain();
         self.last_io = i as u32;
         // FIFO traffic does not change any timed device. Other MMIO
         // writes can change the sample rate or arm a new transfer.
         self.catch_up();
-        self.deadline = self.deadline.min((self.cycles | 255) + 1);
+        self.deadline = self.deadline.min(self.next_tick());
+        if i < 0x40 {
+            self.cp_pointers()
+        }
         let old = get(&self.io[i..], n);
         set(&mut self.io[i..], n, v);
 
         match i {
             0 => self.set16(0, 12),
             2 => {
-                // The linked FIFO is consumed synchronously, so a newly
-                // armed breakpoint can already be at the current cursor.
                 if v & 0x22 != 0x22 {
                     self.io[1] &= !16
-                } else if v & 0x11 == 0x11 && self.reg(0x3c).rotate_left(16) == self.reg(0x3014) {
+                }
+                self.read_on();
+                // The linked FIFO is consumed synchronously, so a newly
+                // armed breakpoint can already be at the read pointer.
+                if v & 0x33 == 0x33 && self.at_breakpoint() {
                     self.io[1] |= 16
                 }
             }
+            0x3c | 0x3e => self.read_on(),
             0x100a => self.set16(i, v & 3 | old & !v & 12),
+            0x300c..0x3018 => self.align_pipe(),
             0x3000 => self.set32(i, old & !v),
             0x5002 if self.dsp_lle.is_some() => {
                 let mail = self.reg(0x5000);
@@ -493,6 +796,7 @@ impl Bus {
                             &mut crate::wii::banks(&mut self.ram, &mut self.wii),
                             mail,
                             self.mail_reply as u16,
+                            &mut self.mixer.limiter,
                         );
                     } else {
                         self.mixer
@@ -594,10 +898,18 @@ impl Bus {
             0x6000 => self.set32(i, (old & !v & 0x54) | (v & 0x2a)),
             0x6004 => self.set32(i, old & !v & 4 | v & 2),
             0x601c => {
-                self.di_due = if v & 1 != 0 {
-                    self.cycles + 8192
-                } else {
+                self.di_due = if v & 1 == 0 {
                     u64::MAX
+                } else if self.reg(0x6008) >> 24 == 0xa8 {
+                    let (pos, _, n) = self.dvd_request();
+                    if let Some(part) = &mut self.wii_disc {
+                        part.expect(pos, n)
+                    } else if let Some(disc) = &mut self.disc {
+                        disc.expect(pos, n)
+                    }
+                    self.cycles + self.drive_time(pos, n)
+                } else {
+                    self.cycles + 8192
                 }
             }
             0x6434 => {
@@ -627,53 +939,16 @@ impl Bus {
                     let command = self.reg(i + 4);
                     self.set32(i + 4, 0);
                     if v & 2 != 0 {
-                        let start = (self.reg(i - 8) & 0x3ffffe0) as usize;
-                        let end = start + (self.reg(i - 4) & 0x3ffffe0) as usize;
-                        if end <= RAM {
-                            self.ram[start..end].fill(0);
-                            if i == 0x680c
-                                && self.reg(0x6800) & 0x380 == 0x100
-                                && command < 0x08000000
-                            {
-                                let offset = (command >> 6) as usize;
-                                if let Some(rom) = &self.ipl {
-                                    if let Some(src) = rom.get(offset..offset + end - start) {
-                                        self.ram[start..end].copy_from_slice(src);
-                                    }
-                                } else {
-                                    crate::font::read(offset, &mut self.ram[start..end])
-                                }
-                            } else if i == 0x680c
-                                && self.reg(0x6800) & 0x380 == 0x100
-                                && command == 0x20000100
-                                && end - start >= 64
-                            {
-                                // Return a valid SRAM settings block even with no card.
-                                // Flag 2 selects stereo. The four big-endian words
-                                // at 0x0c have sums 4 and 0xfff8 (complemented).
-                                self.ram[start + 0x13] = 4;
-                                self.ram[start..start + 4].copy_from_slice(&[0, 4, 0xff, 0xf8]);
-                                if self.ipl.is_some() {
-                                    // YAGCD 10.5.1 lists bits 5 and 3 set on a
-                                    // configured console. Checksums per 10.5.3
-                                    // over the four words at 0x0c.
-                                    self.ram[start + 0x13] = 0x2c;
-                                    let (mut c1, mut c2) = (0u16, 0u16);
-                                    for w in self.ram[start + 0x0c..start + 0x14].chunks_exact(2) {
-                                        let v = u16::from_be_bytes([w[0], w[1]]);
-                                        c1 = c1.wrapping_add(v);
-                                        c2 = c2.wrapping_add(v ^ 0xffff);
-                                    }
-                                    self.ram[start..start + 2].copy_from_slice(&c1.to_be_bytes());
-                                    self.ram[start + 2..start + 4]
-                                        .copy_from_slice(&c2.to_be_bytes());
-                                }
-                                for (slot, card) in self.cards.iter().enumerate() {
-                                    if card.is_some() {
-                                        self.ram[start + 0x3a + slot] = 0xff;
-                                    }
-                                }
-                            }
+                        let len = (self.reg(i - 4) & 0x3ffffe0) as usize;
+                        if let Some(at) = self.dma_place(self.reg(i - 8), len) {
+                            let chip = i == 0x680c && self.reg(0x6800) & 0x380 == 0x100;
+                            let data = match chip {
+                                true => self.boot_chip(command, len),
+                                false => vec![0; len],
+                            };
+                            self.touch(at, len);
+                            crate::wii::banks(&mut self.ram, &mut self.wii)[at..at + len]
+                                .copy_from_slice(&data);
                         }
                     }
                 }
@@ -704,18 +979,76 @@ impl Bus {
                 self.set32(base + 16, u32::from_be_bytes(data));
             }
         } else {
-            let start = (self.reg(base + 4) & 0x3ffffe0) as usize;
             let len = (self.reg(base + 8) & 0x3ffffe0) as usize;
-            if let Some(buf) = self.ram.get_mut(start..start + len) {
-                self.cards[slot].as_mut().unwrap().transfer(buf, mode);
+            let Some(at) = self.dma_place(self.reg(base + 4), len) else {
+                return;
+            };
+            self.expect(at, len);
+            self.touch(at, len);
+            let mut banks = crate::wii::banks(&mut self.ram, &mut self.wii);
+            let card = self.cards[slot].as_mut().unwrap();
+            card.transfer(&mut banks[at..at + len], mode);
+        }
+    }
+    /// The physical address of a transfer between a device and one of the two banks.
+    fn dma_place(&mut self, at: u32, len: usize) -> Option<usize> {
+        let at = at as usize & self.dma_address_mask() & !31;
+        crate::wii::banks(&mut self.ram, &mut self.wii)
+            .holds(at, len)
+            .then_some(at)
+    }
+    /// What the chip with the boot ROM, the clock and the settings sends for a command.
+    fn boot_chip(&self, command: u32, len: usize) -> Vec<u8> {
+        let mut data = vec![0; len];
+        if command < 0x08000000 {
+            let offset = (command >> 6) as usize;
+            if let Some(rom) = &self.ipl {
+                if let Some(src) = rom.get(offset..offset + len) {
+                    data.copy_from_slice(src);
+                }
+            } else {
+                crate::font::read(offset, &mut data)
+            }
+        } else if command == 0x20000100 && len >= 64 {
+            // Return a valid SRAM settings block even with no card.
+            // Flag 2 selects stereo. The four big-endian words
+            // at 0x0c have sums 4 and 0xfff8 (complemented).
+            data[0x13] = 4;
+            data[..4].copy_from_slice(&[0, 4, 0xff, 0xf8]);
+            if self.ipl.is_some() {
+                // YAGCD 10.5.1 lists bits 5 and 3 set on a
+                // configured console. Checksums per 10.5.3
+                // over the four words at 0x0c.
+                data[0x13] = 0x2c;
+                let (mut c1, mut c2) = (0u16, 0u16);
+                for w in data[0x0c..0x14].chunks_exact(2) {
+                    let v = u16::from_be_bytes([w[0], w[1]]);
+                    c1 = c1.wrapping_add(v);
+                    c2 = c2.wrapping_add(v ^ 0xffff);
+                }
+                data[..2].copy_from_slice(&c1.to_be_bytes());
+                data[2..4].copy_from_slice(&c2.to_be_bytes());
+            }
+            for (slot, card) in self.cards.iter().enumerate() {
+                if card.is_some() {
+                    data[0x3a + slot] = 0xff;
+                }
             }
         }
+        data
     }
     fn aram_dma(&mut self) {
         let m = (self.reg(0x5020) & 0x3ffffe0) as usize;
         let a = (self.reg(0x5024) & 0x3ffffe0) as usize;
         let count = self.reg(0x5028);
         let n = (count & 0x3ffffe0) as usize;
+        if m + n <= RAM {
+            if count >> 31 != 0 {
+                self.touch(m, n)
+            } else {
+                self.expect(m, n)
+            }
+        }
         if m + n <= RAM && a + n <= self.aram.len() {
             let main = &mut self.ram[m..m + n];
             if count >> 31 == 0 {
@@ -734,29 +1067,116 @@ impl Bus {
         self.set32(0x5028, count & 0x80000000);
         self.io[0x500b] |= 32;
     }
+    /// Devices are looked at every 256 cycles and at the start of each line. This is
+    /// the first such time after now.
+    fn next_tick(&self) -> u64 {
+        let step = self.line_cycles();
+        ((self.cycles | 255) + 1).min((self.cycles / step + 1) * step)
+    }
     // Restore the phase at the last skipped service boundary before
     // changing any timed register. No transfer or sample was due there.
     pub fn catch_up(&mut self) {
-        let at = self.cycles & !255;
+        let at = (self.cycles & !255).max(self.cycles - self.cycles % self.line_cycles());
         if at > self.audio_time {
             self.sound(at - self.audio_time);
             self.audio_time = at;
         }
     }
-    // Stop at the first tick that could expose a sample, DMA or DSP reply.
+    // Stop at the first tick that could raise an interrupt or bring a DSP reply. What
+    // a program can read of the sound output catches up before, see `catch_up`, and
+    // so does its memory before a write.
     #[cfg(all(feature = "dynarec", target_arch = "x86_64"))]
-    pub fn poll_limit(&self) -> u64 {
+    pub fn poll_limit(&mut self) -> u64 {
         if self.mixer.pending_poll() || self.dsp_lle.as_ref().is_some_and(|d| d.active()) {
             return self.cycles;
         }
-        let mut delta = (self.clock() - self.sample_phase).div_ceil(48000);
-        let ctrl = self.reg(0x6c00);
-        if ctrl & 1 != 0 {
-            let rate = if ctrl & 2 != 0 { 48000 } else { 32000 };
-            delta = delta.min((self.clock() - self.ai_phase).div_ceil(rate));
+        if self.gx.finish || self.gx.token.is_some() {
+            return self.cycles;
         }
-        let due = self.di_due.min(self.audio_time + delta);
-        (due + 255) & !255
+        let clock = self.clock();
+        let mut due = self.di_due;
+        if let Some((at, _)) = self.signals.front() {
+            due = due.min(*at)
+        }
+        // Cycles until this many samples are complete.
+        let after = |samples: u64, phase: u64, rate: u64| {
+            (samples * clock).saturating_sub(phase).div_ceil(rate)
+        };
+        let ctrl = self.reg(0x6c00);
+        if ctrl & 1 != 0 && ctrl & 16 == 0 {
+            let rate = if ctrl & 2 != 0 { 48000 } else { 32000 };
+            let left = self.reg(0x6c0c).wrapping_sub(self.reg(0x6c08));
+            let left = if left == 0 { 1 << 32 } else { u64::from(left) };
+            due = due.min(self.audio_time + after(left, self.ai_phase, rate));
+        }
+        let (start, bytes) = self.dma_block();
+        let playing = self.half(0x5036) & 0x8000 != 0 && bytes != 0;
+        if playing {
+            // A sample takes three thirds, or two at 32 kHz.
+            let words = u64::from((bytes - self.dma_pos.min(bytes)).div_ceil(4).max(1));
+            let samples = if ctrl & 64 != 0 {
+                (3 * words - u64::from(self.dma_phase)).div_ceil(2)
+            } else {
+                words
+            };
+            due = due.min(self.audio_time + after(samples, self.sample_phase, 48000));
+        }
+        let from = start as usize & self.dma_address_mask() & !31;
+        // At 32 kHz the last word is mixed with the first one of the next block.
+        let next = self.reg(0x5030) as usize & self.dma_address_mask() & !31;
+        let next = playing && ctrl & 64 != 0 && self.wii.is_some() && next != from;
+        self.keep_sound([
+            playing.then_some((from, bytes as usize)),
+            next.then_some((self.reg(0x5030) as usize & self.dma_address_mask() & !31, 4)),
+        ]);
+        let step = self.line_cycles();
+        let due = due.min(u64::MAX / 2);
+        ((due + 255) & !255).min(due.div_ceil(step) * step)
+    }
+    /// Start and size of the block that is playing.
+    fn dma_block(&self) -> (u32, u32) {
+        let programmed = (self.reg(0x5030), (self.half(0x5036) & 32767) * 32);
+        self.playing.unwrap_or(programmed)
+    }
+    /// Memory that must not change before the sound output has read it.
+    #[cfg(all(feature = "dynarec", target_arch = "x86_64"))]
+    fn keep_sound(&mut self, blocks: [Option<(usize, usize)>; 2]) {
+        if self.sounding != blocks
+            && let Some(space) = &self.space
+        {
+            for (at, len) in self.sounding.into_iter().flatten() {
+                space.mark_sound(at, len, false)
+            }
+            for (at, len) in blocks.into_iter().flatten() {
+                space.mark_sound(at, len, true)
+            }
+            self.sounding = blocks;
+        }
+    }
+    /// The next line from `line` on where `scan` does something.
+    #[cfg(all(feature = "dynarec", target_arch = "x86_64"))]
+    pub fn next_scan(&self, line: u64) -> u64 {
+        let lines = self.lines();
+        let mut next = lines;
+        if self.wii.is_some() && line <= lines / 2 {
+            next = lines / 2
+        }
+        let first = self.beam_half(0);
+        for j in 0..4 {
+            let i = 0x2030 + 4 * j;
+            let y = (self.half(i) & 1023) as u64;
+            let h = (self.half(i + 2) & 2047) as u64;
+            let half = self.half_width();
+            if y != 0 && h <= 2 * half && self.io[i] & 16 != 0 {
+                let beam = (y - 1) * 2 + u64::from(h > half);
+                if let Some(at) = beam.checked_sub(first)
+                    && at >= line
+                {
+                    next = next.min(at)
+                }
+            }
+        }
+        next
     }
     // DMAU and DMAL split a seven-bit count of 32-byte lines.
     // Transfers complete at the trigger write, so the queue stays empty.
@@ -769,23 +1189,37 @@ impl Bus {
         } else {
             lines as usize * 32
         };
+        if lower & 16 != 0 && self.fifo_valid(mem, len) {
+            self.expect(mem, len)
+        }
         let mut banks = crate::wii::banks(&mut self.ram, &mut self.wii);
-        let Some(main) = banks.get_mut(mem..mem + len) else {
-            return;
-        };
         let Some(local) = self.locked.get_mut(cache..cache + len) else {
             return;
         };
         if lower & 16 != 0 {
-            local.copy_from_slice(main)
-        } else {
+            if let Some(main) = banks.get(mem..mem + len) {
+                local.copy_from_slice(main)
+            }
+        } else if let Some(main) = banks.get_mut(mem..mem + len) {
             main.copy_from_slice(local)
         }
     }
     pub fn tick(&mut self) {
+        self.sound(self.cycles - self.audio_time);
+        self.audio_time = self.cycles;
+        self.report_signals();
         if self.cycles >= self.di_due {
             self.di_due = u64::MAX;
-            self.dvd();
+            if self.io[0x601f] & 1 != 0 {
+                self.dvd()
+            }
+            if let Some(wii) = &mut self.wii {
+                if let Some((at, 1..)) = wii.drive_work(&mut self.ram) {
+                    self.last_read = (at >> 2) as u32;
+                }
+                wii.finish_read(&mut self.ram, self.wii_disc.as_mut());
+                self.start_drive()
+            }
             self.interrupts()
         }
         if let Some(dsp) = self.dsp_lle.as_deref_mut() {
@@ -808,8 +1242,6 @@ impl Bus {
             self.io[0x500b] |= 128;
             self.interrupts()
         }
-        self.sound(self.cycles - self.audio_time);
-        self.audio_time = self.cycles;
     }
     /// Mirror the interpreter's mailboxes, halt state and CPU interrupt
     /// request into the DSP registers the CPU reads.
@@ -835,9 +1267,28 @@ impl Bus {
             self.interrupts()
         }
     }
-    fn dvd(&mut self) {
-        let cmd = self.reg(0x6008);
-        let id = cmd & 255 == 0x40;
+    /// Cycles that the drive takes for a read. Our own choice: far less than a real one,
+    /// as nobody likes to wait, but usually enough for the storage of the host to be
+    /// ready, so that the picture does not stop meanwhile. A read shortly behind the start
+    /// of the last one needs no search.
+    fn drive_time(&self, at: u64, bytes: usize) -> u64 {
+        let clock = self.clock();
+        let ahead = ((at >> 2) as u32).wrapping_sub(self.last_read);
+        let search = if ahead <= NEAR { 5000 } else { 250 };
+        clock / search + bytes as u64 * clock / (96 << 20)
+    }
+    /// The time for the first request that the other processor of the Wii has for it.
+    fn start_drive(&mut self) {
+        if self.di_due == u64::MAX
+            && let Some(wii) = &mut self.wii
+            && let Some((at, bytes)) = wii.drive_work(&mut self.ram)
+        {
+            self.di_due = self.cycles + self.drive_time(at, bytes);
+        }
+    }
+    /// Position on the disc, address in memory and size.
+    fn dvd_request(&self) -> (u64, usize, usize) {
+        let id = self.reg(0x6008) & 255 == 0x40;
         let pos = if id {
             0
         } else {
@@ -845,19 +1296,26 @@ impl Bus {
         };
         let m = (self.reg(0x6014) & 0x3ffffe0) as usize;
         let n = (self.reg(0x6018) & 0x3ffffe0) as usize;
+        (pos, m, n)
+    }
+    fn dvd(&mut self) {
+        let cmd = self.reg(0x6008);
+        let (pos, m, n) = self.dvd_request();
+        if matches!(cmd >> 24, 0xa8 | 0x12) && m + n <= RAM {
+            self.touch(m, n.max(32))
+        }
         let ok = match cmd >> 24 {
             0xa8 => {
                 self.reads += 1;
-                self.last_read = pos as u32;
+                self.last_read = (pos >> 2) as u32;
                 if let Some(part) = &mut self.wii_disc {
                     m + n <= RAM && part.read(pos, &mut self.ram[m..m + n]).is_ok()
                 } else {
                     m + n <= RAM
-                        && self.disc.as_mut().is_some_and(|f| {
-                            f.seek(SeekFrom::Start(pos))
-                                .and_then(|_| f.read_exact(&mut self.ram[m..m + n]))
-                                .is_ok()
-                        })
+                        && self
+                            .disc
+                            .as_mut()
+                            .is_some_and(|f| f.read(pos, &mut self.ram[m..m + n]).is_ok())
                 }
             }
             0x12 if n >= 32 && m + n <= RAM => {
@@ -958,6 +1416,14 @@ impl Bus {
             self.clock() / 60000 * 1001
         }
     }
+    fn line_cycles(&self) -> u64 {
+        match (self.wii.is_some(), self.pal) {
+            (true, true) => 729_000_000 / 50 / 625,
+            (true, false) => 729_000_000 / 60000 * 1001 / 525,
+            (false, true) => 486_000_000 / 50 / 625,
+            (false, false) => 486_000_000 / 60000 * 1001 / 525,
+        }
+    }
     pub fn lines(&self) -> u64 {
         if self.pal { 625 } else { 525 }
     }
@@ -1048,7 +1514,7 @@ impl Bus {
             let mut lr = [0; 2];
             let ctrl = self.half(0x5036);
             let programmed = (self.reg(0x5030), (ctrl & 32767) * 32);
-            let (start, bytes) = self.playing.unwrap_or(programmed);
+            let (start, bytes) = self.dma_block();
             if ctrl & 32768 != 0 && bytes != 0 {
                 if self.wii.is_some() {
                     self.playing = Some((start, bytes));
@@ -1148,6 +1614,28 @@ fn wii_audio_state_preserves_the_latched_buffer_during_a_queue_change() {
 }
 
 #[test]
+fn a_redirected_pipe_beyond_its_end_writes_on() {
+    let mut b = Bus::new();
+    b.enable_wii();
+    b.set16(2, 0);
+    // The address part of this end is zero.
+    b.set32(0x300c, 0);
+    b.set32(0x3010, 0x04000000);
+    for start in [0x1000_1020, 0x2040] {
+        b.set32(0x3014, start);
+        b.align_pipe();
+        for i in 0..24 {
+            b.write(0xcc008000, 4, 0x01020304 + i)
+        }
+        b.drain();
+        assert_eq!(b.reg(0x3014), start + 96);
+        for i in 0..24 {
+            assert_eq!(b.read(0x8000_0000 | start + 4 * i, 4), 0x01020304 + i)
+        }
+    }
+    assert_eq!(b.ram[..32], [0; 32]);
+}
+#[test]
 fn redirected_wii_fifo_stays_in_mem2_and_wraps() {
     let mut b = Bus::new();
     b.enable_wii();
@@ -1155,10 +1643,13 @@ fn redirected_wii_fifo_stays_in_mem2_and_wraps() {
     b.set32(0x300c, 0x10001000);
     b.set32(0x3010, 0x10001020);
     b.set32(0x3014, 0x10001034);
+    b.align_pipe();
     b.write_pair(0xcc008000, 0x11223344, 0x55667788);
     b.write(0xcc008000, 4, 0x99aabbcc);
     assert_eq!(b.reg(0x3014), 0x10001000);
     b.write(0xcc008000, 1, 0x55);
+    assert_eq!(b.wii.as_ref().unwrap().mem2[0x1000], 0);
+    b.drain();
     let mem = &b.wii.as_ref().unwrap().mem2;
     assert_eq!(
         &mem[0x1034..0x1040],
@@ -1168,6 +1659,31 @@ fn redirected_wii_fifo_stays_in_mem2_and_wraps() {
     );
     assert_eq!(mem[0x1000], 0x55);
     assert_eq!(b.ram[0x1000..0x1040], [0; 64]);
+}
+
+#[test]
+fn a_font_for_the_second_bank_leaves_the_program_in_the_first_one_alone() {
+    let mut b = Bus::new();
+    b.enable_wii();
+    b.ram[0x20000..0x20100].fill(0xaa);
+    let read = |b: &mut Bus, command: u32, at: u32, len: u32| {
+        b.write(0xcc006800, 4, 0x130);
+        b.write(0xcc006810, 4, command);
+        b.write(0xcc00680c, 4, 0x35);
+        b.write(0xcc006804, 4, at);
+        b.write(0xcc006808, 4, len);
+        b.write(0xcc00680c, 4, 3);
+        assert_eq!(b.reg(0x680c) & 1, 0);
+        b.write(0xcc006800, 4, 0);
+    };
+    read(&mut b, 0x1fcf00 << 6, 0x9002_0000, 0x100);
+    let font = b.wii.as_ref().unwrap().mem2[0x20000..0x20100].to_vec();
+    assert_eq!(&font[..4], b"Yay0");
+    assert!(b.ram[0x20000..0x20100].iter().all(|&v| v == 0xaa));
+    // The same into the first bank, and nothing for an address in no bank.
+    read(&mut b, 0x1fcf00 << 6, 0x8002_0000, 0x100);
+    assert_eq!(b.ram[0x20000..0x20100], font[..]);
+    read(&mut b, 0x1fcf00 << 6, 0x93ff_ffe0, 0x100);
 }
 
 #[test]

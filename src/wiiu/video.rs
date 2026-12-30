@@ -13,8 +13,10 @@
 //!   buffer gets the sRGB curve when the scan buffer has an sRGB format.
 use super::{
     gx2::{self, Call, State, Surf},
+    memory::{BLOCK, WINDOWS},
     ops::Op,
     texture::{Description, Format, Kind},
+    tiles::Plane,
     *,
 };
 
@@ -153,8 +155,8 @@ fn main(@builtin(global_invocation_id) id:vec3<u32>){
     }
 }
 
-/// Tiled pictures that programs access through a linear window. Free addresses in front
-/// of the code of the application.
+/// Copies of tiled pictures for programs that want them as rows, if there is no space for
+/// a window. Free addresses in front of the code of the application.
 const APERTURES: (u32, u32) = (0x0110_0000, 0x0200_0000);
 /// Offsets in GX2ContextState. The list restores the state of the context.
 const CONTEXT_LIST_SIZE: u32 = 0x9804;
@@ -170,6 +172,31 @@ struct Aperture {
     slice: u32,
     at: u32,
     len: u32,
+}
+impl Aperture {
+    /// The surface and the bytes of a row. Rows have the pitch of the level like the
+    /// tiled ones.
+    fn plane(&self) -> Result<(Plane, usize), String> {
+        let word = |at: u32| {
+            let at = at as usize;
+            u32::from_be_bytes(self.surface[at..at + 4].try_into().unwrap())
+        };
+        if self.surface.len() != 0x74 {
+            return Err("invalid linear window".into());
+        }
+        let image = tiles::Image::parse(word);
+        let plane = image.plane(self.level, self.slice)?;
+        let size = image.surface.level(self.level)?;
+        let pitch = if self.level == 0 {
+            word(0x3c)
+        } else {
+            size.pitch
+        };
+        Ok((plane, pitch as usize * plane.bytes))
+    }
+    fn live(&self) -> bool {
+        self.at >= WINDOWS.0
+    }
 }
 
 /// The work of a draw call.
@@ -445,6 +472,7 @@ impl Video {
     }
     /// Moves everything that only the GPU has to where a saved state finds it.
     pub fn collect(&mut self, m: &mut Memory) -> Result<(), String> {
+        m.settle_windows()?;
         #[cfg(feature = "host-gpu")]
         {
             self.host.write_back(m, 0, u32::MAX, true)?;
@@ -453,8 +481,14 @@ impl Video {
                 (self.width, self.height) = (w, h);
             }
         }
-        #[cfg(not(feature = "host-gpu"))]
-        let _ = m;
+        Ok(())
+    }
+    /// Opens the windows of a saved state.
+    pub fn reopen(&self, m: &mut Memory) -> Result<(), String> {
+        for window in self.apertures.values().filter(|a| a.live()) {
+            let (plane, stride) = window.plane()?;
+            m.open_window(window.at, plane, stride)?;
+        }
         Ok(())
     }
     /// Takes over the host device of the state that this one replaces.
@@ -1076,6 +1110,10 @@ impl Video {
             GX2DrawDone | GX2WaitTimeStamp => {
                 #[cfg(feature = "host-gpu")]
                 self.host.finish(m)?;
+                m.settle_windows()?;
+                for (at, len) in m.windows() {
+                    self.read_by_cpu(m, at, len as u32)?;
+                }
                 1
             }
             GX2GetRetiredTimeStamp | GX2GetLastSubmittedTimeStamp => {
@@ -1236,6 +1274,7 @@ impl Video {
                 if self.swaps.wrapping_sub(self.flips) < 2 {
                     self.swaps = self.swaps.wrapping_add(1);
                 }
+                m.settle_windows()?;
                 #[cfg(feature = "host-gpu")]
                 self.host.swap(m);
                 0
@@ -1252,66 +1291,53 @@ impl Video {
                 0
             }
             GX2AllocateTilingApertureEx => {
-                let image = tiles::Image::read(m, a)?;
-                let plane = image.plane(b, c)?;
-                // Rows have the pitch of the level like the tiled ones.
-                let level = image.surface.level(b)?;
-                let pitch = if b == 0 {
-                    m.word(a + 0x3c)
-                } else {
-                    level.pitch
+                let mut new = Aperture {
+                    surface: m.view(a, 0x74)?.to_vec(),
+                    level: b,
+                    slice: c,
+                    at: 0,
+                    len: 0,
                 };
-                let stride = pitch as usize * plane.bytes;
-                let len = (stride * plane.height).next_multiple_of(256) as u32;
-                let mut at = APERTURES.0;
-                for used in self.apertures.values() {
-                    if at + len <= used.at {
-                        break;
-                    }
-                    at = used.at + used.len;
-                }
-                if at + len > APERTURES.1 {
-                    return Err("no space for a linear window".into());
-                }
+                tiles::Image::read(m, a)?;
+                let (plane, stride) = new.plane()?;
                 self.read_by_cpu(m, plane.base, plane.extent as u32)?;
-                let mut data = vec![0; stride * plane.height];
-                plane.load(m, 0, &mut data, stride)?;
-                m.put(at, &data)?;
-                let surface = m.view(a, 0x74)?.to_vec();
-                self.apertures.insert(
-                    at,
-                    Aperture {
-                        surface,
-                        level: b,
-                        slice: c,
-                        at,
-                        len,
-                    },
-                );
+                let len = stride * plane.height;
+                let free = |(from, to): (u32, u32), unit: usize| {
+                    let len = u32::try_from(len.next_multiple_of(unit)).ok()?;
+                    let mut at = from;
+                    for used in self.apertures.range(from..to).map(|a| a.1) {
+                        if at.checked_add(len)? <= used.at {
+                            break;
+                        }
+                        at = used.at + used.len;
+                    }
+                    (at.checked_add(len)? <= to).then_some((at, len))
+                };
+                let live = free((WINDOWS.0, WINDOWS.end()), BLOCK)
+                    .filter(|(at, _)| m.open_window(*at, plane, stride).is_ok());
+                if let Some(place) = live {
+                    (new.at, new.len) = place;
+                } else {
+                    let place = free(APERTURES, 256).ok_or("no space for a linear window")?;
+                    (new.at, new.len) = place;
+                    let mut data = vec![0; len];
+                    plane.load(m, 0, &mut data, stride)?;
+                    m.put(new.at, &data)?;
+                }
+                let at = new.at;
+                self.apertures.insert(at, new);
                 output(m, args[4], at);
                 output(m, args[5], at);
                 0
             }
             GX2FreeTilingAperture => {
-                let Aperture {
-                    surface,
-                    level,
-                    slice,
-                    at,
-                    ..
-                } = self.apertures.remove(&a).ok_or("unknown linear window")?;
-                let word = |at: u32| {
-                    let at = at as usize;
-                    u32::from_be_bytes(surface[at..at + 4].try_into().unwrap())
-                };
-                let image = tiles::Image::parse(word);
-                let plane = image.plane(level, slice)?;
-                let size = image.surface.level(level)?;
-                let pitch = if level == 0 { word(0x3c) } else { size.pitch };
-                let stride = pitch as usize * plane.bytes;
-                let data = m.view(at, stride * plane.height)?.to_vec();
-                plane.store(m, 0, &data, stride, (plane.width, plane.height))?;
-                m.marks.mark(plane.base, plane.extent);
+                let old = self.apertures.remove(&a).ok_or("unknown linear window")?;
+                if !m.close_window(old.at)? {
+                    let (plane, stride) = old.plane()?;
+                    let data = m.view(old.at, stride * plane.height)?.to_vec();
+                    plane.store(m, 0, &data, stride, (plane.width, plane.height))?;
+                    m.marks.mark(plane.base, plane.extent);
+                }
                 0
             }
             GX2PatchDisplayList => {

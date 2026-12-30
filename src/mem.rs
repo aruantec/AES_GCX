@@ -1,6 +1,7 @@
 //! Guest physical memory as the graphics unit addresses it: MEM1 from 0 and,
 //! on Wii, MEM2 from 0x10000000 (https://wiibrew.org/wiki/Memory_Map).
 //! Ranges never span banks; indexing outside a bank panics like a slice.
+use crate::space::touched;
 use std::ops::{Index, IndexMut, Range, RangeFrom};
 
 pub(crate) const MEM2_BASE: usize = 0x1000_0000;
@@ -63,6 +64,12 @@ impl<'a> From<&'a Vec<u8>> for Mem<'a> {
     }
 }
 
+impl<'a> From<&'a crate::space::Ram> for Mem<'a> {
+    fn from(ram: &'a crate::space::Ram) -> Self {
+        Self { ram, mem2: &[] }
+    }
+}
+
 impl<'a, const N: usize> From<&'a [u8; N]> for Mem<'a> {
     fn from(ram: &'a [u8; N]) -> Self {
         Self { ram, mem2: &[] }
@@ -119,10 +126,12 @@ impl<'a> MemMut<'a> {
     #[inline]
     pub fn get_mut(&mut self, r: Range<usize>) -> Option<&mut [u8]> {
         let len = r.end.checked_sub(r.start)?;
-        match split(r.start) {
+        let bytes = match split(r.start) {
             (true, o) => self.mem2.get_mut(o..o.checked_add(len)?),
             (false, o) => self.ram.get_mut(o..o.checked_add(len)?),
-        }
+        }?;
+        touched(bytes);
+        Some(bytes)
     }
     #[inline]
     pub fn holds(&self, at: usize, n: usize) -> bool {
@@ -150,10 +159,12 @@ impl Index<usize> for MemMut<'_> {
 impl IndexMut<usize> for MemMut<'_> {
     #[inline]
     fn index_mut(&mut self, at: usize) -> &mut u8 {
-        match split(at) {
+        let byte = match split(at) {
             (true, o) => &mut self.mem2[o],
             (false, o) => &mut self.ram[o],
-        }
+        };
+        touched(std::slice::from_ref(byte));
+        byte
     }
 }
 
@@ -173,10 +184,12 @@ impl IndexMut<Range<usize>> for MemMut<'_> {
     #[inline]
     fn index_mut(&mut self, r: Range<usize>) -> &mut [u8] {
         let len = r.end - r.start;
-        match split(r.start) {
+        let bytes = match split(r.start) {
             (true, o) => &mut self.mem2[o..o + len],
             (false, o) => &mut self.ram[o..o + len],
-        }
+        };
+        touched(bytes);
+        bytes
     }
 }
 
